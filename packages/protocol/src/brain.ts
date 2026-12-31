@@ -28,7 +28,7 @@ export interface InboundEnvelope {
     height?: number | null;
   }>;
   audioBufferBase64?: string;
-  audioFormat?: 'pcm16' | 'wav' | 'opus' | 'webm' | 'mp3';
+  audioFormat?: 'pcm16' | 'wav' | 'opus' | 'webm' | 'mp4' | 'mp3';
   replyToTaskId?: string | null;
   requestedVoiceCallback?: boolean;
   handsFreeActive?: boolean;
@@ -117,6 +117,8 @@ export interface GatewayDispatchResponse {
   textReply: string;
   twoLineFallbackText: string;
   spokenText: string | null;
+  transcript?: string;
+  audioError?: string;
   audioBase64?: string | null;
   audioMimeType?: string | null;
   task?: TaskRecord | null;

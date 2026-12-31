@@ -51,15 +51,16 @@ export interface HubConfig {
   };
   voice: {
     asr: {
-      provider: 'doubao-streaming' | 'openai-whisper' | 'local-sensevoice' | 'passthrough';
+      provider: 'local-whisper' | 'doubao-streaming' | 'openai-whisper' | 'local-sensevoice' | 'passthrough';
       endpoint?: string;
       api_key?: string;
       model?: string;
     };
     tts: {
-      provider: 'doubao-tts' | 'openai-tts' | 'edge-tts' | 'silent-wav';
+      provider: 'system' | 'doubao-tts' | 'openai-tts' | 'edge-tts' | 'silent-wav';
       endpoint?: string;
       api_key?: string;
+      voiceId?: string;
       voice_id?: string;
       speed?: number;
     };
@@ -174,7 +175,7 @@ export function createDefaultHubConfig(): HubConfig {
       admin_token: process.env.DVA_ADMIN_TOKEN || '',
     },
     features: {
-      voice_enabled: false,
+      voice_enabled: true,
       car_enabled: false,
     },
     models: {
@@ -199,12 +200,11 @@ export function createDefaultHubConfig(): HubConfig {
     },
     voice: {
       asr: {
-        provider: process.env.OPENAI_API_KEY ? 'openai-whisper' : 'passthrough',
+        provider: 'local-whisper',
         api_key: process.env.OPENAI_API_KEY || '',
       },
       tts: {
-        provider: 'silent-wav',
-        voice_id: 'zh_female_cancan',
+        provider: 'system',
         speed: 1.08,
       },
     },

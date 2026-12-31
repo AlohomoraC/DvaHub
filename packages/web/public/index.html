@@ -12,7 +12,7 @@
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="icon" id="site-favicon-link" href="./favicon.png?v=black" type="image/png">
   <link rel="apple-touch-icon" id="site-apple-icon-link" href="./favicon.png?v=black">
-  <link rel="stylesheet" href="./styles.css?v=45">
+  <link rel="stylesheet" href="./styles.css?v=48">
 </head>
 <body>
   <div class="workspace-shell" id="workspace-shell">
@@ -121,6 +121,19 @@
         >■ 停止</button>
         <button
           type="button"
+          class="h5-fab-voice-btn"
+          id="btn-h5-voice-fab"
+          aria-label="语音输入"
+          title="语音输入"
+        >
+          <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="7" y="2.75" width="6" height="9.5" rx="3"></rect>
+            <path d="M4.25 9.75a5.75 5.75 0 0 0 11.5 0"></path>
+            <path d="M10 15.5v2.25M7.25 17.75h5.5"></path>
+          </svg>
+        </button>
+        <button
+          type="button"
           class="h5-fab-open-btn"
           id="btn-h5-open-composer"
           aria-expanded="false"
@@ -135,6 +148,16 @@
 
       <footer class="composer-wrap" id="composer-wrap">
         <div id="composer-error-banner" class="inline-alert-banner" role="alert" hidden></div>
+        <div id="voice-ptt-hud" class="voice-ptt-hud" role="status" hidden>
+          <span class="voice-hud-dot" id="voice-hud-dot" aria-hidden="true"></span>
+          <span class="voice-hud-bars" aria-hidden="true"><span></span><span></span><span></span><span></span></span>
+          <span class="voice-hud-timer" id="voice-hud-timer" aria-live="off">0:00</span>
+          <span class="voice-hud-hint" id="voice-hud-hint" aria-live="polite">正在录音</span>
+          <div class="voice-hud-actions" id="voice-hud-actions" hidden>
+            <button type="button" class="voice-hud-cancel-btn" id="btn-voice-cancel" aria-label="取消录音">取消</button>
+            <button type="button" class="voice-hud-finish-btn" id="btn-voice-finish" aria-label="结束录音并转写">转写</button>
+          </div>
+        </div>
         <div id="composer-reply-bar" class="composer-reply-bar" hidden>
           <span class="composer-reply-text" id="composer-reply-label"></span>
           <button type="button" class="icon-btn btn-xs" id="btn-cancel-reply-task" aria-label="取消关联任务">✕</button>
@@ -149,6 +172,15 @@
             placeholder="发消息或交代任务…"
             enterkeyhint="send"
           ></textarea>
+          <button
+            type="button"
+            class="voice-ptt-btn"
+            id="btn-voice-ptt"
+            aria-label="按住说话，上滑取消"
+            hidden
+          >
+            <span id="voice-ptt-label">按住说话</span>
+          </button>
           <div class="composer-bottom-bar">
             <div class="composer-bottom-left">
               <label
@@ -171,6 +203,25 @@
                 </svg>
                 <span class="composer-attach-label mobile-only">图片</span>
               </label>
+              <button
+                type="button"
+                class="voice-mode-btn"
+                id="btn-voice-mode"
+                aria-label="语音输入"
+                aria-pressed="false"
+                title="点击或按住语音输入"
+              >
+                <svg class="icon-mic" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="7" y="2.75" width="6" height="9.5" rx="3"></rect>
+                  <path d="M4.25 9.75a5.75 5.75 0 0 0 11.5 0"></path>
+                  <path d="M10 15.5v2.25M7.25 17.75h5.5"></path>
+                </svg>
+                <svg class="icon-keyboard" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
+                  <rect x="2.25" y="4.5" width="15.5" height="11" rx="2"></rect>
+                  <path d="M5.5 8h.01M8.5 8h.01M11.5 8h.01M14.5 8h.01M5.5 11h.01M14.5 11h.01M7.75 12.25h4.5"></path>
+                </svg>
+                <span class="voice-mode-label mobile-only" id="voice-mode-label">语音</span>
+              </button>
               <button
                 type="button"
                 class="composer-collapse-btn mobile-only"
@@ -740,6 +791,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="./assets/app.js?v=45"></script>
+  <script type="module" src="./assets/app.js?v=48"></script>
 </body>
 </html>

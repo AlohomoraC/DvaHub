@@ -15,7 +15,7 @@ import {
   type DriverStartTurnInput,
   type DriverTurnResult,
 } from '@dva/protocol';
-import { DvaHubServer } from '@dva/hub';
+import { DvaHubServer, stageBrainImagesForCli } from '@dva/hub';
 import { selectHighestSemverBinary } from '@dva/driver-codex';
 import { DvaNodeDaemon } from './daemon.js';
 import { discoverLocalGitProjects } from './local-inspector.js';
@@ -1705,5 +1705,137 @@ describe('D.va Mandatory Isolated Acceptance Benchcase Suite (BC-01 .. BC-08)', 
     assert.match(capturedSystemPrompt, /你是 Nova（个人超级助手与跨端多 Agent 调度总控）/);
     assert.match(capturedSystemPrompt, /助手灵魂与人设设定 \(SOUL\.md\)/);
     assert.match(capturedSystemPrompt, /崇尚第一性原理与零冗余极简架构设计/);
+  });
+
+  it('BC-16: delivers completed task result reliably via ACKed outbox across transient WSS disconnects without falsely parking task as daemon restart', async () => {
+    let finishTurn: (() => void) | null = null;
+    const codex = new BenchProgrammableDriver('codex', async () => {
+      await new Promise<void>((resolve) => {
+        finishTurn = resolve;
+      });
+      return {
+        nativeSessionId: 'codex_bc16_reliable',
+        status: 'done',
+        finalSummaryMd: '### 语音全链路接入已完成\n\n已完成 Web 与 H5 语音输入及播报核验。',
+      };
+    });
+    daemon = await startBenchDaemon(codex);
+
+    const task = await hub.orchestrator.dispatchDirectTask({
+      projectId: 'bench-mac:dva-bench-app',
+      agentKind: 'codex',
+      prompt: '接入 Web 与 H5 语音功能',
+      sourceChannel: 'web',
+    });
+    await waitFor(() => finishTurn !== null);
+
+    // Wait >3s so the orphan grace window (3000ms) has elapsed, simulating a real long-running task
+    await new Promise((r) => setTimeout(r, 3150));
+
+    // Forcibly drop the Hub<->Node WSS connection right as the task finishes on the client!
+    const internalWs = (daemon as unknown as { ws: { terminate: () => void } | null }).ws;
+    internalWs?.terminate();
+    finishTurn!();
+
+    // Daemon must automatically reconnect with the same bootId, flush its pendingResultOutbox,
+    // and transition the task cleanly to `done` — NEVER parking it as "客户端守护进程在任务执行期间发生了重启"!
+    await waitFor(() => hub.db.getTask(task.taskId)?.status === 'done', 10_000);
+    const finalTask = hub.db.getTask(task.taskId)!;
+    assert.equal(finalTask.status, 'done');
+    assert.match(finalTask.finalSummaryMd ?? '', /语音全链路接入已完成/);
+    assert.doesNotMatch(finalTask.finalSummaryMd ?? '', /守护进程在任务执行期间发生了重启/);
+  });
+
+  it('BC-17: stages Brain image attachments from 0700 data dir into 0755/0644 temp workspace for dropped-privilege CLI models and carries topic-slice images into follow-up dispatches', async () => {
+    // 1. Simulate `/data` (`0700`) root-only attachment storage and verify `stageBrainImagesForCli`
+    //    materializes `0755` dir + `0644` image under `/tmp` and cleans up cleanly
+    const restrictedDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dva-bc17-data0700-'));
+    fs.chmodSync(restrictedDataDir, 0o700);
+    const pngBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+      'base64',
+    );
+    const lockedImgPath = path.join(restrictedDataDir, 'att_locked.png');
+    fs.writeFileSync(lockedImgPath, pngBytes, { mode: 0o600 });
+
+    const staged = stageBrainImagesForCli([
+      {
+        attachmentId: 'att_bc17_1',
+        fileName: 'mic-error.png',
+        mimeType: 'image/png',
+        storagePath: lockedImgPath,
+        dataUrl: `data:image/png;base64,${pngBytes.toString('base64')}`,
+      },
+      {
+        attachmentId: 'att_bc17_2',
+        fileName: 'dataurl-only.png',
+        mimeType: 'image/png',
+        storagePath: '',
+        dataUrl: `data:image/png;base64,${pngBytes.toString('base64')}`,
+      },
+    ]);
+
+    try {
+      assert.ok(staged.stageDir && fs.existsSync(staged.stageDir));
+      assert.equal(staged.stagedImages.length, 2);
+      const dirMode = fs.statSync(staged.stageDir!).mode & 0o777;
+      const fileMode = fs.statSync(staged.stagedImages[0]!.storagePath).mode & 0o777;
+      assert.equal(dirMode, 0o755, 'Staged image directory must be world-traversable (0755) for setuid CLI');
+      assert.equal(fileMode, 0o644, 'Staged image file must be world-readable (0644) for setuid CLI');
+      assert.notEqual(staged.stagedImages[0]!.storagePath, lockedImgPath);
+      assert.deepEqual(fs.readFileSync(staged.stagedImages[1]!.storagePath), pngBytes);
+    } finally {
+      const dirToVerify = staged.stageDir!;
+      staged.cleanup();
+      assert.equal(fs.existsSync(dirToVerify), false, 'Staged image directory must be deleted on cleanup');
+      fs.rmSync(restrictedDataDir, { recursive: true, force: true });
+    }
+
+    // 2. Verify Turn 1 uploaded image is inherited when Turn 2 dispatches a task in the same topic slice
+    const codex = new BenchProgrammableDriver('codex', async () => ({
+      nativeSessionId: 'codex_bc17_img',
+      status: 'done',
+      finalSummaryMd: '已根据附带截图优化麦克风权限提示。',
+    }));
+    daemon = await startBenchDaemon(codex);
+
+    const convId = 'conv_bc17_img_topic';
+    const turn1Res = await fetch(`http://127.0.0.1:${hubPort}/api/v1/gateway/inbound`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        requestId: 'req_bc17_turn1',
+        channel: 'web',
+        conversationId: convId,
+        inputModality: 'text',
+        text: '这是web上的异常要怎么处理?',
+        attachments: [
+          {
+            fileName: 'web-mic-denied.png',
+            mimeType: 'image/png',
+            dataBase64: pngBytes.toString('base64'),
+          },
+        ],
+      }),
+    });
+    assert.equal(turn1Res.status, 200);
+
+    const turn2Res = await fetch(`http://127.0.0.1:${hubPort}/api/v1/gateway/inbound`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        requestId: 'req_bc17_turn2',
+        channel: 'web',
+        conversationId: convId,
+        inputModality: 'text',
+        text: '帮我在 dva-bench-app 里由 codex 修复这个麦克风异常提示文案',
+      }),
+    });
+    assert.equal(turn2Res.status, 200);
+    const turn2Body = (await turn2Res.json()) as { task?: { taskId: string } | null };
+    assert.ok(turn2Body.task?.taskId);
+    await waitFor(() => hub.db.getTask(turn2Body.task!.taskId)?.status === 'done');
+    assert.equal(codex.turns.length, 1);
+    assert.match(codex.turns[0]!.prompt, /web-mic-denied\.png/, 'Follow-up dispatch must inherit Turn 1 topic image');
   });
 });

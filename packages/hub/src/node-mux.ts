@@ -52,6 +52,7 @@ export interface NodeEventHandlers {
  */
 export class NodeMultiplexer {
   private readonly nodes = new Map<string, ConnectedNode>();
+  private readonly lastBootIdByMachine = new Map<string, string>();
   private readonly activeWatchers = new Map<string, Set<WebSocket>>();
   private readonly externalWatchRefs = new Map<string, number>();
   private readonly sessionToMachine = new Map<string, string>();
@@ -435,31 +436,46 @@ export class NodeMultiplexer {
         }
       }
 
-      // Reconcile orphaned `running` / `waiting_hitl` tasks that died when `dva-node` restarted or upgraded
-      const activeIds = new Set(params.activeTasks.map((s) => s.taskId));
-      const now = Date.now();
-      for (const orphan of this.db.listRunningTasksForMachine(params.machineId)) {
-        if (activeIds.has(orphan.taskId)) continue;
-        if (now - orphan.updatedAt < 3000) continue;
-        const latestSess = this.db.getLatestSessionForTask(orphan.taskId);
-        if (latestSess) {
-          this.db.updateSessionStatus(latestSess.sessionRefId, 'interrupted');
-        }
-        const reconciled = this.db.updateTask(orphan.taskId, {
-          status: 'parked',
-          finalSummaryMd:
-            orphan.finalSummaryMd ||
-            '客户端守护进程在任务执行期间发生了重启或版本升级，原进程已退出；点击下方「重新执行」即可恢复任务。',
-          voiceBrief: '客户端重启导致任务中断，可重新执行恢复',
-        });
-        if (reconciled) {
-          const milestone = this.db.addMilestone({
-            taskId: orphan.taskId,
-            phase: 'completed',
-            summaryText: '检测到客户端守护进程重启，已自动结束悬空运行状态',
+      // Reconcile orphaned `running` / `waiting_hitl` tasks ONLY when `dva-node` actually restarted (new `bootId`).
+      // A transient WSS network reconnect from the SAME daemon `bootId` (or tasks buffered in `pendingResultTaskIds`)
+      // must NEVER falsely mark completed/finishing tasks as daemon-restart orphans.
+      const prevBootId = this.lastBootIdByMachine.get(params.machineId);
+      const isSameDaemonProcess = Boolean(
+        params.bootId && prevBootId && params.bootId === prevBootId,
+      );
+      if (params.bootId) {
+        this.lastBootIdByMachine.set(params.machineId, params.bootId);
+      }
+
+      if (!isSameDaemonProcess) {
+        const coveredIds = new Set<string>([
+          ...params.activeTasks.map((s) => s.taskId),
+          ...(params.pendingResultTaskIds ?? []),
+        ]);
+        const now = Date.now();
+        for (const orphan of this.db.listRunningTasksForMachine(params.machineId)) {
+          if (coveredIds.has(orphan.taskId)) continue;
+          if (now - orphan.updatedAt < 3000) continue;
+          const latestSess = this.db.getLatestSessionForTask(orphan.taskId);
+          if (latestSess) {
+            this.db.updateSessionStatus(latestSess.sessionRefId, 'interrupted');
+          }
+          const reconciled = this.db.updateTask(orphan.taskId, {
+            status: 'parked',
+            finalSummaryMd:
+              orphan.finalSummaryMd ||
+              '客户端守护进程在任务执行期间发生了重启或版本升级，原进程已退出；点击下方「重新执行」即可恢复任务。',
+            voiceBrief: '客户端重启导致任务中断，可重新执行恢复',
           });
-          this.broadcast({ type: 'task.updated', task: reconciled });
-          this.broadcast({ type: 'milestone.created', milestone });
+          if (reconciled) {
+            const milestone = this.db.addMilestone({
+              taskId: orphan.taskId,
+              phase: 'completed',
+              summaryText: '检测到客户端守护进程重启，已自动结束悬空运行状态',
+            });
+            this.broadcast({ type: 'task.updated', task: reconciled });
+            this.broadcast({ type: 'milestone.created', milestone });
+          }
         }
       }
     }

@@ -99,12 +99,22 @@ export function sanitizeVoiceBrief(raw: string, maxChars: number = 110): string 
   let text = raw.trim();
   if (!text) return '任务状态已更新，详情可在工作台查看。';
 
-  // Strip fenced code blocks completely
-  text = text.replace(/```[\s\S]*?```/g, '');
+  // Discard unfinished fences too, e.g. when replaying a partial streaming reply.
+  text = text.replace(/(```|~~~)[\s\S]*?(?:\1|$)/g, '').replace(/`[^`\n]*`/g, '');
+  const lines = text.split(/\r?\n/).map(line => line.trim()).filter(line =>
+    line && !/^[a-zA-Z0-9+/=_-]{256,}/.test(line) && !/^(?:\||\$ |Traceback|at\s+\S+\s*\(|File "|(?:const|let|var|import|export|def|function|class)\s+|\d{4}-\d\d-\d\d[T ]\d\d:|\[?(?:debug|info|warn(?:ing)?|error|trace|fatal)\b|\{".*":)/i.test(line)
+  );
+  const conclusion = lines.findIndex(line => /^(?:#+\s*)?(?:\*\*)?(?:核心结论|结论|总结|最终结果)(?=[:：\s*]|$)/.test(line));
+  const brief = conclusion >= 0 ? lines.slice(conclusion) : lines;
+  const nextSection = brief.findIndex((line, i) => i > 0 && /^(?:#+\s|\*\*(?:详情|日志|具体步骤|验证过程))/.test(line));
+  text = brief.slice(0, nextSection < 0 ? 3 : Math.min(nextSection, 3)).join('\n')
+    .replace(/^(?:#+\s*)?(?:\*\*)?(?:核心结论|结论|总结|最终结果)(?=[:：\s*]|$)(?:\*\*)?[：:]?\s*/, '');
+  if (!text) return '详情请查看文字回复。';
+  text = text.slice(0, Math.max(1024, maxChars * 4));
   // Strip URLs
   text = text.replace(/https?:\/\/\S+/gi, '相关链接');
-  // Strip Unix/relative file paths like /a/b/c.ts or packages/hub/src/index.ts
-  text = text.replace(/(?:~\/|\/|[a-zA-Z0-9_.-]+\/)[a-zA-Z0-9_./-]+\.[a-zA-Z0-9]+/g, '相关文件');
+  // Unix, Windows and relative paths, including directories without extensions.
+  text = text.replace(/(?:[a-zA-Z]:[\\/]|~?\/|[a-zA-Z0-9_.-]+[\\/])[a-zA-Z0-9_.\\/-]+/g, '相关文件');
   // Strip 7-40 hex commit hashes
   text = text.replace(/\b[0-9a-f]{7,40}\b/gi, '');
   // Strip function call syntax or snake_case code identifiers

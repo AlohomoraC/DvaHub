@@ -160,6 +160,8 @@ export interface NodeHelloParams {
   projects: NodeProjectRegistration[];
   drivers: DriverCapabilityDescriptor[];
   activeTasks?: NodeActiveTaskSnapshot[];
+  pendingResultTaskIds?: string[];
+  bootId?: string;
   dataCompliance?: boolean;
   complianceLocked?: boolean;
   managerAgent?: string;

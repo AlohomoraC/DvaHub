@@ -1,3 +1,4 @@
+import product from '../../../package.json' with { type: 'json' };
 import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -7,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { WebSocketServer, type WebSocket } from 'ws';
 import {
   expandHomePath,
+  normalizeVoiceAliases,
   sanitizeVoiceBrief,
   type AuditCategory,
   type AuditSeverity,
@@ -43,6 +45,7 @@ import { NodeMultiplexer } from './node-mux.js';
 import { InteractionBus } from './interaction-bus.js';
 import { TaskOrchestrator } from './orchestrator.js';
 import { ReplyModalityResolver } from './modality.js';
+import { VoiceRequestError, audioFormat, decodeClip, clipLimit } from './voice-http.js';
 import { VoiceEngine } from './voice-engine.js';
 import { FeishuLongConnAdapter } from './feishu-adapter.js';
 import { FileFirstContextEngine } from './context-memory.js';
@@ -615,11 +618,26 @@ export class DvaHubServer {
     envelope: InboundEnvelope,
     signal?: AbortSignal,
   ): Promise<GatewayDispatchResponse> {
-    let text = (envelope.text ?? '').trim();
-    if (!text && envelope.inputModality === 'audio' && envelope.audioBufferBase64) {
-      const audioBytes = Buffer.from(envelope.audioBufferBase64, 'base64');
-      text = await this.voiceEngine.transcribe(audioBytes, envelope.audioFormat ?? 'wav');
-    }
+    if (envelope.inputModality !== 'audio') return this.routeInbound(envelope, signal);
+    const transcript = envelope.text?.trim()
+      ? normalizeVoiceAliases(envelope.text.trim()).normalizedText
+      : await this.transcribeClip(
+          decodeClip(envelope.audioBufferBase64),
+          audioFormat(envelope.audioFormat ?? 'wav'),
+          signal,
+        );
+    const reply = await this.routeInbound(
+      { ...envelope, text: transcript, audioBufferBase64: undefined },
+      signal,
+    );
+    return { ...reply, transcript };
+  }
+
+  private async routeInbound(
+    envelope: InboundEnvelope,
+    signal?: AbortSignal,
+  ): Promise<GatewayDispatchResponse> {
+    const text = (envelope.text ?? '').trim();
 
     const { publicAttachments, brainImages, taskAttachments } =
       this.resolveInboundAttachments(envelope);
@@ -637,6 +655,43 @@ export class DvaHubServer {
         `conv_${crypto.randomUUID().slice(0, 12)}`;
 
     const priorMessages = this.db.listThreadMessages(activeThreadId, 24);
+    let effectiveBrainImages = brainImages;
+    let effectiveTaskAttachments = taskAttachments;
+    if (brainImages.length === 0 && !isTaskThread && priorMessages.length > 0) {
+      let lastTaskLinkIdx = -1;
+      for (let i = priorMessages.length - 1; i >= 0; i--) {
+        if (priorMessages[i]!.role === 'assistant' && priorMessages[i]!.meta?.kind === 'task_link') {
+          lastTaskLinkIdx = i;
+          break;
+        }
+      }
+      const inheritedIds: string[] = [];
+      const topicSlice = priorMessages.slice(lastTaskLinkIdx + 1);
+      for (let i = topicSlice.length - 1; i >= 0; i--) {
+        const rawAtts = topicSlice[i]!.meta?.attachments;
+        if (!Array.isArray(rawAtts)) continue;
+        for (const att of rawAtts) {
+          const aid =
+            att && typeof att === 'object' && 'attachmentId' in att && typeof att.attachmentId === 'string'
+              ? att.attachmentId
+              : '';
+          if (aid && !inheritedIds.includes(aid)) {
+            inheritedIds.push(aid);
+            if (inheritedIds.length >= MAX_ATTACHMENTS_PER_MESSAGE) break;
+          }
+        }
+        if (inheritedIds.length >= MAX_ATTACHMENTS_PER_MESSAGE) break;
+      }
+      if (inheritedIds.length > 0) {
+        const inherited = this.resolveInboundAttachments({
+          ...envelope,
+          attachmentIds: inheritedIds,
+          attachments: undefined,
+        });
+        effectiveBrainImages = inherited.brainImages;
+        effectiveTaskAttachments = inherited.taskAttachments;
+      }
+    }
     const hasUserInput = Boolean(text || publicAttachments.length > 0);
 
     if (hasUserInput) {
@@ -649,13 +704,24 @@ export class DvaHubServer {
         });
         this.broadcastEvent({ type: 'conversation.updated', conversation: conv });
       }
+      const userMeta: Record<string, unknown> = {};
+      if (publicAttachments.length > 0) userMeta.attachments = publicAttachments;
+      if (envelope.inputModality === 'audio') {
+        userMeta.inputModality = 'audio';
+        if (typeof envelope.sourceMeta?.voiceDurationMs === 'number' && envelope.sourceMeta.voiceDurationMs > 0) {
+          userMeta.voiceDurationMs = envelope.sourceMeta.voiceDurationMs;
+        }
+        if (typeof envelope.sourceMeta?.voiceMimeType === 'string' && envelope.sourceMeta.voiceMimeType) {
+          userMeta.voiceMimeType = envelope.sourceMeta.voiceMimeType;
+        }
+      }
       const userMsg = this.db.addThreadMessage({
         threadId: activeThreadId,
         role: 'user',
         contentMd: text,
         sourceChannel: envelope.channel,
         sourceDeviceId: envelope.sourceDeviceId ?? null,
-        meta: publicAttachments.length > 0 ? { attachments: publicAttachments } : null,
+        meta: Object.keys(userMeta).length > 0 ? userMeta : null,
       });
       this.broadcastEvent({ type: 'message.created', message: userMsg });
     }
@@ -720,7 +786,7 @@ export class DvaHubServer {
         envelope.replyToTaskId,
         effectiveTextForBrain,
         enrichedEnvelope,
-        taskAttachments,
+        effectiveTaskAttachments,
       );
       if (hasOriginConv) {
         const linkedTask = taskRes.task ?? this.db.getTask(envelope.replyToTaskId);
@@ -769,7 +835,7 @@ export class DvaHubServer {
         signal,
         recentMessages: priorMessages,
         clientInspections,
-        attachments: brainImages.length > 0 ? brainImages : undefined,
+        attachments: effectiveBrainImages.length > 0 ? effectiveBrainImages : undefined,
         onThinkingDelta: (delta) => {
           if (signal?.aborted) return;
           accumulatedThinking += delta;
@@ -838,7 +904,7 @@ export class DvaHubServer {
 
     const modality = this.modalityResolver.resolve({
       isAsyncCompletion: false,
-      inputModality: enrichedEnvelope.inputModality,
+      inputModality: enrichedEnvelope.sourceMeta?.dictated === true ? 'audio' : enrichedEnvelope.inputModality,
       explicitOverride: decision.modality_override,
       requestedVoiceCallback: enrichedEnvelope.requestedVoiceCallback,
       handsFreeActive: enrichedEnvelope.handsFreeActive,
@@ -1089,7 +1155,7 @@ export class DvaHubServer {
           taskId: decision.target_task_id,
           prompt: effectiveTaskPrompt,
           sourceChannel: enrichedEnvelope.channel,
-          attachments: taskAttachments.length > 0 ? taskAttachments : undefined,
+          attachments: effectiveTaskAttachments.length > 0 ? effectiveTaskAttachments : undefined,
         });
         if (!isTaskThread && (effectiveTaskPrompt || publicAttachments.length > 0)) {
           this.db.addThreadMessage({
@@ -1131,7 +1197,7 @@ export class DvaHubServer {
             Boolean(enrichedEnvelope.requestedVoiceCallback) ||
             decision.modality_override === 'force_voice',
           collaborative: true,
-          attachments: taskAttachments.length > 0 ? taskAttachments : undefined,
+          attachments: effectiveTaskAttachments.length > 0 ? effectiveTaskAttachments : undefined,
         });
         return this.finalizeGatewayResponse({
           activeThreadId,
@@ -1180,7 +1246,7 @@ export class DvaHubServer {
         requestedVoiceCallback:
           Boolean(enrichedEnvelope.requestedVoiceCallback) ||
           decision.modality_override === 'force_voice',
-        attachments: taskAttachments.length > 0 ? taskAttachments : undefined,
+        attachments: effectiveTaskAttachments.length > 0 ? effectiveTaskAttachments : undefined,
       });
 
       return this.finalizeGatewayResponse({
@@ -1282,7 +1348,7 @@ export class DvaHubServer {
   ): Promise<GatewayDispatchResponse> {
     const modality = this.modalityResolver.resolve({
       isAsyncCompletion: false,
-      inputModality: envelope.inputModality,
+      inputModality: envelope.sourceMeta?.dictated === true ? 'audio' : envelope.inputModality,
       explicitOverride: 'auto',
       requestedVoiceCallback: envelope.requestedVoiceCallback,
       handsFreeActive: envelope.handsFreeActive,
@@ -1504,10 +1570,17 @@ export class DvaHubServer {
 
     let audioBase64: string | null = null;
     let audioMimeType: string | null = null;
+    let audioError: string | undefined;
     if (input.outputModality === 'speak' && input.spokenText) {
-      const synth = await this.voiceEngine.synthesizeFull(input.spokenText, 110);
-      audioBase64 = synth.audioBuffer.toString('base64');
-      audioMimeType = synth.mimeType;
+      input.spokenText = sanitizeVoiceBrief(input.spokenText, 110);
+      try {
+        const synth = await this.voiceEngine.synthesizeFull(input.spokenText, 110);
+        audioBase64 = synth.audioBuffer.toString('base64');
+        audioMimeType = synth.mimeType;
+      } catch {
+        // The turn may already have dispatched a task. Keep its receipt so Web/H5 never retries it.
+        audioError = '语音合成失败，请使用文字回复或重播';
+      }
     }
 
     return {
@@ -1521,6 +1594,7 @@ export class DvaHubServer {
       spokenText: input.spokenText,
       audioBase64,
       audioMimeType,
+      audioError,
       task: input.task ?? null,
       childTasks: input.childTasks,
       needsClarification: input.needsClarification ?? false,
@@ -1698,6 +1772,23 @@ export class DvaHubServer {
   // HTTP Control Plane, Named-Frame SSE, Context Memory & Static Web Hosting
   // ==========================================================================
 
+  private async transcribeClip(
+    bytes: Buffer,
+    format: InboundEnvelope['audioFormat'],
+    signal?: AbortSignal,
+  ): Promise<string> {
+    if (!bytes.length) throw new VoiceRequestError(400, '录音为空');
+    let transcript: string;
+    try {
+      transcript = await this.voiceEngine.transcribe(bytes, format, signal);
+    } catch (error) {
+      throw new VoiceRequestError(502, error instanceof Error ? error.message : '语音识别失败');
+    }
+    signal?.throwIfAborted();
+    if (!transcript.trim()) throw new VoiceRequestError(422, '未识别到有效语音内容');
+    return normalizeVoiceAliases(transcript.trim()).normalizedText;
+  }
+
   private async handleHttpRequest(
     req: http.IncomingMessage,
     res: http.ServerResponse,
@@ -1726,6 +1817,7 @@ export class DvaHubServer {
         this.sendJson(res, 200, {
           ok: true,
           service: 'dva-hub',
+          version: product.version,
           time: Date.now(),
           authRequired: Boolean(this.requiredAdminToken || smtpReady),
           authMode: smtpReady ? 'email_otp' : 'bootstrap_token',
@@ -3277,6 +3369,60 @@ export class DvaHubServer {
         return;
       }
 
+      if (method === 'POST' && pathname === '/api/v1/voice/asr') {
+        const started = Date.now();
+        const controller = new AbortController();
+        const cancel = () => controller.abort();
+        res.once('close', cancel);
+        try {
+          const mime = req.headers['content-type'] || '';
+          let bytes: Buffer;
+          let format: InboundEnvelope['audioFormat'];
+          if (mime.startsWith('application/json')) {
+            const body = await this.readJsonBody<Partial<InboundEnvelope>>(req, 6 * 1024 * 1024);
+            bytes = decodeClip(body?.audioBufferBase64);
+            format = audioFormat(body.audioFormat ?? 'webm');
+          } else {
+            format = audioFormat(mime);
+            bytes = await this.readRawBody(req, clipLimit);
+          }
+          const text = await this.transcribeClip(bytes, format, controller.signal);
+          if (!res.destroyed) this.sendJson(res, 200, { text, transcript: text, elapsedMs: Date.now() - started });
+        } catch (err) {
+          if (!res.destroyed) {
+            this.sendJson(res, err instanceof VoiceRequestError ? err.status : 500, {
+              error: err instanceof Error ? err.message : '语音识别失败',
+              elapsedMs: Date.now() - started,
+            });
+          }
+        } finally {
+          res.off('close', cancel);
+        }
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/v1/voice/tts') {
+        const body = await this.readJsonBody<{ text?: string }>(req, 128 * 1024);
+        if (typeof body?.text !== 'string' || !body.text.trim()) {
+          throw new VoiceRequestError(400, '请提供播报文本');
+        }
+        try {
+          const synth = await this.voiceEngine.synthesizeFull(body.text, 110);
+          this.sendJson(res, 200, {
+            spokenText: synth.cleanText,
+            audioBase64: synth.audioBuffer.toString('base64'),
+            mimeType: synth.mimeType,
+            audioMimeType: synth.mimeType,
+          });
+        } catch {
+          this.sendJson(res, 502, {
+            error: '语音合成失败',
+            spokenText: sanitizeVoiceBrief(body.text, 110),
+          });
+        }
+        return;
+      }
+
       if (method === 'POST' && pathname === '/api/v1/gateway/inbound') {
         const body = await this.readJsonBody<Partial<InboundEnvelope>>(
           req,
@@ -3771,7 +3917,7 @@ export class DvaHubServer {
       this.sendJson(res, 404, { error: `Route ${method} ${pathname} not found` });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      this.sendJson(res, 500, { error: message });
+      this.sendJson(res, err instanceof VoiceRequestError ? err.status : 500, { error: message });
     }
   }
 
@@ -3829,14 +3975,14 @@ export class DvaHubServer {
   private handleVoiceIntercomSocket(ws: WebSocket): void {
     const audioBuffers: Buffer[] = [];
     let currentTtsAbort: AbortController | null = null;
-    let audioFormat: 'pcm16' | 'wav' | 'opus' | 'webm' | 'mp3' = 'webm';
+    let format: InboundEnvelope['audioFormat'] = 'webm';
 
     ws.on('close', () => {
       currentTtsAbort?.abort();
       this.handsFreeVoiceClients.delete(ws);
     });
 
-    ws.on('message', async (rawData, isBinary) => {
+    const handleMessage = async (rawData: WebSocket.RawData, isBinary: boolean) => {
       if (isBinary) {
         audioBuffers.push(Buffer.from(rawData as Buffer));
         return;
@@ -3866,7 +4012,7 @@ export class DvaHubServer {
       }
 
       if (type === 'audio.format' && typeof msg.format === 'string') {
-        audioFormat = msg.format as typeof audioFormat;
+        format = audioFormat(msg.format);
         return;
       }
 
@@ -3879,7 +4025,7 @@ export class DvaHubServer {
         if (!transcript && audioBuffers.length > 0) {
           const merged = Buffer.concat(audioBuffers);
           audioBuffers.length = 0;
-          transcript = await this.voiceEngine.transcribe(merged, audioFormat);
+          transcript = await this.transcribeClip(merged, format, abortController.signal);
         } else {
           audioBuffers.length = 0;
         }
@@ -3935,6 +4081,13 @@ export class DvaHubServer {
           ws.send(JSON.stringify({ type: 'voice.turn.done' }));
         }
       }
+    };
+    ws.on('message', (data, binary) => {
+      void handleMessage(data, binary).catch(() => {
+        if (ws.readyState === ws.OPEN) {
+          ws.send(JSON.stringify({ type: 'voice.error', message: '语音处理失败' }));
+        }
+      });
     });
   }
 
@@ -4417,7 +4570,7 @@ export class DvaHubServer {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       total += buf.length;
       if (total > maxBytes) {
-        throw new Error('请求体超出大小限制');
+        throw new VoiceRequestError(413, '请求体超出大小限制');
       }
       chunks.push(buf);
     }
@@ -4428,19 +4581,13 @@ export class DvaHubServer {
     req: http.IncomingMessage,
     maxBytes: number = 4 * 1024 * 1024,
   ): Promise<T> {
-    const chunks: Buffer[] = [];
-    let total = 0;
-    for await (const chunk of req) {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      total += buf.length;
-      if (total > maxBytes) {
-        throw new Error('请求体超出大小限制');
-      }
-      chunks.push(buf);
-    }
-    const raw = Buffer.concat(chunks).toString('utf8').trim();
+    const raw = (await this.readRawBody(req, maxBytes)).toString('utf8').trim();
     if (!raw) return {} as T;
-    return JSON.parse(raw) as T;
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      throw new VoiceRequestError(400, 'JSON 格式错误');
+    }
   }
 
   private sendJson(res: http.ServerResponse, status: number, payload: unknown): void {

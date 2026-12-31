@@ -29,9 +29,11 @@ RUN npm run build && \
       integrations/dsh-cordis-plugin/package.json integrations/dsh-cordis-plugin/dist
 
 FROM node:24-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git python3 && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git python3 python3-venv espeak-ng libgomp1 && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-ENV NODE_ENV=production
+COPY packages/hub/voice ./packages/hub/voice
+RUN python3 -m venv /opt/voice && /opt/voice/bin/pip install --no-cache-dir -r packages/hub/voice/requirements.txt
+ENV NODE_ENV=production DVA_VOICE_PYTHON=/opt/voice/bin/python HF_HOME=/data/voice-cache
 COPY --from=builder /app/package.json /app/package-lock.json /app/client-bundle.tar.gz ./
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/packages/protocol/package.json ./packages/protocol/package.json

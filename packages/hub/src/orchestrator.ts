@@ -1,4 +1,5 @@
 import {
+  sanitizeVoiceBrief,
   stripDiffStatPayloads,
   type AgentKind,
   type ChannelKind,
@@ -622,9 +623,33 @@ export class TaskOrchestrator {
     this.broadcast({ type: 'milestone.created', milestone });
   }
 
+  private buildFastDeterministicBrief(
+    taskTitle: string,
+    status: EventResultParams['status'],
+    finalSummaryMd: string,
+  ): string {
+    const statusPhrase =
+      status === 'done'
+        ? '已完成'
+        : status === 'parked'
+          ? '已安全挂起等待处理'
+          : '执行遇到异常已暂停';
+    const lines = finalSummaryMd
+      .split(/\r?\n/)
+      .map((l) => l.trim().replace(/^[-*+>\d.)\s]+/, ''))
+      .filter((l) => l.length > 4 && !l.startsWith('```') && !l.startsWith('|') && !l.startsWith('#'));
+    const core = sanitizeVoiceBrief(lines[0] || taskTitle, 64).replace(/[。！？.!?]+$/, '');
+    return sanitizeVoiceBrief(`${taskTitle}${statusPhrase}，${core}。`, 95);
+  }
+
   private async handleResult(params: EventResultParams): Promise<void> {
     const task = this.db.getTask(params.taskId);
     if (!task) return;
+
+    // Idempotency guard for at-least-once ACKed `event.result` retries across WSS reconnects
+    if (task.status === params.status && task.finalSummaryMd === params.finalSummaryMd) {
+      return;
+    }
 
     this.db.updateSessionStatus(
       params.sessionRefId,
@@ -633,8 +658,9 @@ export class TaskOrchestrator {
       params.worktreeCwd,
     );
 
-    // Write-Time Dual-Summary Generation: persist full Markdown immediately, then distill `voice_brief`
-    const voiceBrief = await this.brain.generateVoiceBrief(
+    // 1. Persist terminal status & full Markdown IMMEDIATELY in <10ms so `event.result` RPC ACK
+    //    returns right away and concurrent WSS reconnects never see a stale `running` state.
+    const fastBrief = this.buildFastDeterministicBrief(
       task.title,
       params.status,
       params.finalSummaryMd,
@@ -643,7 +669,7 @@ export class TaskOrchestrator {
     const updatedTask = this.db.updateTask(task.taskId, {
       status: params.status,
       finalSummaryMd: params.finalSummaryMd,
-      voiceBrief,
+      voiceBrief: fastBrief,
       diffStat: params.diffStat ?? null,
     })!;
 
@@ -652,8 +678,8 @@ export class TaskOrchestrator {
       phase: 'completed',
       summaryText:
         params.status === 'done'
-          ? `任务已完成：${voiceBrief}`
-          : `任务结束（${params.status}）：${params.errorMessage || voiceBrief}`,
+          ? `任务已完成：${fastBrief}`
+          : `任务结束（${params.status}）：${params.errorMessage || fastBrief}`,
       createdAt: params.timestamp,
     });
 
@@ -673,6 +699,19 @@ export class TaskOrchestrator {
 
     for (const listener of this.completionListeners) {
       await listener(updatedTask, milestone.id);
+    }
+
+    // 2. Refine spoken `voice_brief` via LLM asynchronously in background only when voice callback was requested
+    if (task.requestedVoiceCallback) {
+      void this.brain
+        .generateVoiceBrief(task.title, params.status, params.finalSummaryMd)
+        .then((refined) => {
+          if (refined && refined !== fastBrief) {
+            const patched = this.db.updateTask(task.taskId, { voiceBrief: refined });
+            if (patched) this.broadcast({ type: 'task.updated', task: patched });
+          }
+        })
+        .catch(() => undefined);
     }
   }
 

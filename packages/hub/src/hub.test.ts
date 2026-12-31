@@ -1,3 +1,4 @@
+import product from '../../../package.json' with { type: 'json' };
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -38,6 +39,104 @@ describe('@dva/hub control plane', () => {
   afterEach(async () => {
     await hub.stop();
     fs.rmSync(tmpContextDir, { recursive: true, force: true });
+  });
+
+  it('transcribes WebM without dispatch, and routes MP4 once through the audio gateway', async () => {
+    const clip = Buffer.from('TEXT:你好，扣代克斯');
+    const asr = await fetch(baseUrl + '/dva/api/v1/voice/asr', {
+      method: 'POST',
+      body: clip,
+      headers: { 'Content-Type': 'audio/webm;codecs=opus' },
+    });
+    assert.equal(asr.status, 200);
+    const draft = await asr.json() as { text: string; elapsedMs: number };
+    assert.equal(draft.text, '你好，codex');
+    assert.ok(draft.elapsedMs >= 0);
+    assert.equal(hub.db.listConversations(10).length, 0);
+    const result = await fetch(baseUrl + '/api/v1/gateway/inbound', {
+      method: 'POST',
+      body: JSON.stringify({
+        inputModality: 'audio',
+        audioFormat: 'audio/mp4; codecs=mp4a.40.2',
+        conversationId: 'conv_audio',
+        audioBufferBase64: clip.toString('base64'),
+        sourceMeta: { voiceDurationMs: 2400, voiceMimeType: 'audio/mp4' },
+      }),
+    });
+    assert.equal(result.status, 200);
+    const reply = (await result.json()) as { transcript: string; audioBase64: string; outputModality: string };
+    assert.equal(reply.transcript, '你好，codex');
+    assert.equal(reply.outputModality, 'speak');
+    assert.equal(Buffer.from(reply.audioBase64, 'base64').toString('ascii', 0, 4), 'RIFF');
+    const messages = hub.db.listThreadMessages('conv_audio', 10).filter((m) => m.role === 'user');
+    assert.deepEqual(messages.map((m) => m.contentMd), [reply.transcript]);
+    assert.equal(messages[0]?.meta?.inputModality, 'audio');
+    assert.equal(messages[0]?.meta?.voiceDurationMs, 2400);
+  });
+
+  it('returns ASR errors without dispatch and speaks only after a dictated draft is submitted', async () => {
+    for (const [body, status] of [['', 400], ['TEXT:', 422], ['bad', 502]] as const) {
+      const res = await fetch(baseUrl + '/api/v1/voice/asr', {
+        method: 'POST', headers: { 'Content-Type': 'audio/mp4' }, body,
+      });
+      assert.equal(res.status, status);
+      const failure = await res.json() as { error: string; elapsedMs: number };
+      assert.ok(failure.error && failure.elapsedMs >= 0);
+    }
+    assert.equal(hub.db.listConversations(10).length, 0);
+    const sent = await fetch(baseUrl + '/api/v1/gateway/inbound', {
+      method: 'POST',
+      body: JSON.stringify({
+        conversationId: 'conv_draft', inputModality: 'text', text: '你好，扣代克斯',
+        sourceMeta: { dictated: true },
+      }),
+    });
+    const reply = await sent.json() as { outputModality: string; audioBase64: string };
+    assert.equal(reply.outputModality, 'speak');
+    assert.ok(reply.audioBase64);
+    const messages = hub.db.listThreadMessages('conv_draft', 10).filter(m => m.role === 'user');
+    assert.deepEqual(messages.map(m => m.contentMd), ['你好，扣代克斯']);
+  });
+
+  it('rejects invalid clips, silence and unavailable ASR before creating messages', async () => {
+    for (const [payload, status] of [['!', 400], ['TEXT:', 422], ['not audio', 502]] as const) {
+      const result = await fetch(baseUrl + '/api/v1/gateway/inbound', {
+        method: 'POST',
+        body: JSON.stringify({
+          inputModality: 'audio',
+          conversationId: 'conv_bad',
+          audioBufferBase64: payload === '!' ? payload : Buffer.from(payload).toString('base64'),
+        }),
+      });
+      assert.equal(result.status, status);
+    }
+    assert.equal(hub.db.listThreadMessages('conv_bad', 10).length, 0);
+    const unsupported = await fetch(baseUrl + '/api/v1/voice/asr', { method: 'POST', body: 'text' });
+    assert.equal(unsupported.status, 415);
+  });
+
+  it('cleans the conclusion for replay and preserves the conversation on TTS failure', async (t) => {
+    const text = '背景\n### 核心结论\n修复完成。\n[INFO] secret\n```ts\nconst key = 1;\n```\n### 详情\n/tmp/log';
+    const result = await fetch(baseUrl + '/api/v1/voice/tts', {
+      method: 'POST',
+      body: JSON.stringify({ text }),
+    });
+    assert.equal(result.status, 200);
+    assert.equal(((await result.json()) as { spokenText: string }).spokenText, '修复完成。');
+    t.mock.method(hub.voiceEngine, 'synthesizeFull', async () => {
+      throw new Error('unavailable');
+    });
+    const reply = await hub.processInbound({
+      requestId: 'voice-test',
+      channel: 'web',
+      inputModality: 'audio',
+      text: '你好',
+      conversationId: 'conv_fail',
+    });
+    assert.ok(reply.textReply);
+    assert.ok(reply.audioError);
+    assert.equal(reply.audioBase64, null);
+    assert.equal(hub.db.listThreadMessages('conv_fail', 10).filter((m) => m.role === 'assistant').length, 1);
   });
 
   it(' enforces ReplyModalityResolver 3-priority matrix and 2-line text fallback', () => {
@@ -403,11 +502,13 @@ describe('@dva/hub control plane', () => {
       const healthRes = await fetch(`${baseUrl}/api/v1/health`);
       assert.equal(healthRes.status, 200);
       const healthBody = (await healthRes.json()) as {
+        version: string;
         capabilities: {
           supportedChannels: string[];
           attachments: { enabled: boolean; maxFiles: number; uploadModes: string[] };
         };
       };
+      assert.equal(healthBody.version, product.version);
       assert.ok(healthBody.capabilities.supportedChannels.includes('web'));
       assert.ok(healthBody.capabilities.supportedChannels.includes('h5'));
       assert.ok(healthBody.capabilities.supportedChannels.includes('ios'));

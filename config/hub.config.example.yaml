@@ -27,13 +27,21 @@ models:
     timeout_ms: 30000
 
 voice:
+  # macOS 本地运行前在虚拟环境中 pip install -r packages/hub/voice/requirements.txt
+  # 激活环境或设 DVA_VOICE_PYTHON 为该环境的 python 路径。Docker 已安装。
   asr:
-    provider: "openai-whisper"     # 可选: doubao-streaming | openai-whisper | local-sensevoice | passthrough
-    api_key: "${OPENAI_API_KEY}"
+    provider: "local-whisper"  # CPU 离线识别，首次联网下载 tiny，可用 model 指向本地模型目录
+    # model: "tiny"
+    # 切换 openai-whisper 时取消下面注释，可设置 endpoint 指向兼容服务
+    # api_key: "${OPENAI_API_KEY}"
+    # model: "whisper-1"
+    # local-sensevoice / doubao-streaming 需 endpoint 接受二进制音频并返回 JSON text
   tts:
-    provider: "edge-tts"           # 可选: doubao-tts | openai-tts | edge-tts | silent-wav
-    voice_id: "zh-CN-XiaoxiaoNeural"
+    provider: "system"  # macOS say / Linux espeak-ng，也可用 edge-tts CLI
+    voiceId: ""         # 默认 Tingting / cmn，兼容旧字段 voice_id
     speed: 1.08
+    # openai-tts 用 nova，doubao-tts 用 zh_female_cancan 并指定兼容 endpoint
+    # api_key: "${OPENAI_API_KEY}"
 
 channels:
   web_pwa:

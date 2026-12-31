@@ -51,3 +51,24 @@ npm run build && npm run typecheck && npm test && npm run bench:local
 同时请确保**零私有信息泄漏**：
 - 严禁在源码、测试、部署脚本或文档注释中硬编码真实 API Key、个人邮箱、私有服务器 IP/域名或宿主机私有目录；
 - 所有新增可配置项必须在 `.env.example`、`config/*.example.yaml` 与 [`docs/CONFIGURATION.md`](./docs/CONFIGURATION.md) 中同步补充说明。
+
+## 分支与发布
+
+每次开发从最新主干创建分支。
+
+```bash
+git fetch origin
+git switch --no-track -c dev/my-feature origin/master
+```
+
+发版时在开发分支运行 `npm version X.Y.Z --no-git-tag-version`，提交根清单和锁文件，按 [工程规范](AGENTS.md) 完成本地全量验收，再合入 master。若合并改变了代码，重新验收。
+
+```bash
+git switch master
+git pull --ff-only origin master
+tag="release-$(node -p "require('./package.json').version")"
+git tag -a "$tag" master -m "DvaHub $tag"
+git push --atomic origin master "refs/tags/$tag"
+```
+
+从该标签的干净副本部署，核对 `/api/v1/health` 的 `version`，运行 `npm run bench:live`。首个版本为 `release-0.0.1`。

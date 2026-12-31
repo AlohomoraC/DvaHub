@@ -6,6 +6,19 @@ import {
   type AgentSemanticState,
   type SemanticTaskProgress,
 } from './task-progress.js';
+import {
+  DESKTOP_HOLD_THRESHOLD_MS,
+  transcribeIntoDraft,
+  PTT_MAX_DURATION_MS,
+  VoiceAudioPlayer,
+  VoiceRecorder,
+  computePttCancelState,
+  describeMicError,
+  evaluatePttRelease,
+  formatRecordingTimer,
+  formatVoiceDuration,
+  resolveDesktopMicRelease,
+} from './voice-client.js';
 
 interface MachineDriverInfo {
   agentKind: string;
@@ -535,6 +548,32 @@ let sseResyncInFlight: Promise<void> | null = null;
 let currentHitl: InteractionRecord | null = null;
 let currentLineComments: LineComment[] = [];
 
+interface UserVoiceClipCache {
+  objectUrl?: string;
+  audioBase64?: string;
+  mimeType: string;
+  durationMs: number;
+}
+
+interface AssistantTtsCache {
+  audioBase64?: string;
+  objectUrl?: string;
+  mimeType: string;
+  spokenText: string;
+  playedOnce: boolean;
+}
+
+interface GatewayInboundVoiceReply {
+  conversationId?: string | null;
+  transcript?: string | null;
+  textReply?: string;
+  outputModality?: 'speak' | 'text_only';
+  spokenText?: string | null;
+  audioBase64?: string | null;
+  audioMimeType?: string | null;
+  audioError?: string;
+}
+
 // Live SSE Streaming state (strictly isolated per thread so background turns never hijack another thread's composer)
 interface ActiveThreadStream {
   requestId: string;
@@ -551,6 +590,45 @@ interface ActiveThreadStream {
 
 const activeThreadStreams = new Map<string, ActiveThreadStream>();
 const activeStreamsByRequestId = new Map<string, ActiveThreadStream>();
+
+// Unified Desktop Web & H5 Voice Input / Playback state
+let composerVoiceMode = false;
+let voiceRecordingActive = false;
+let voiceAsr: AbortController | null = null;
+let stoppingRecorder = false;
+let dictatedDraft = false;
+let voiceSession = 0;
+
+function leaveVoiceThread(): void {
+  voiceSession++;
+  cancelVoiceInput();
+  voicePlayer.stop();
+}
+let voiceRecordingMode: 'ptt' | 'desktop-hold' | 'desktop-click' = 'ptt';
+let voiceRecorderReady = false;
+let voiceCancelling = false;
+let voicePointerId: number | null = null;
+let voiceKeyActive = false;
+let voiceStartY = 0;
+let voiceStartedAt = 0;
+let voiceHudTimerId: number | null = null;
+let voiceHoldHintTimerId: number | null = null;
+let lastVoiceHudHint = '';
+const userVoiceClips = new Map<string, UserVoiceClipCache>();
+const assistantTtsCache = new Map<string, AssistantTtsCache>();
+const voiceLoadingMsgIds = new Set<string>();
+const voiceBlockedMsgIds = new Set<string>();
+const voiceRecorder = new VoiceRecorder();
+const voicePlayer = new VoiceAudioPlayer({
+  onStateChange: (activeKey, playbackState) => {
+    if (playbackState === 'blocked' && activeKey?.startsWith('msg:')) {
+      voiceBlockedMsgIds.add(activeKey.slice(4));
+    } else if (playbackState === 'playing' && activeKey?.startsWith('msg:')) {
+      voiceBlockedMsgIds.delete(activeKey.slice(4));
+    }
+    patchVoiceButtonsInPlace();
+  },
+});
 let pendingComposerAttachments: PendingComposerAttachment[] = [];
 let liveStreamRafId: number | null = null;
 let liveElapsedTimerId: number | null = null;
@@ -842,22 +920,558 @@ function getActiveStreamForThread(threadId: string = activeThreadId): ActiveThre
 }
 
 function syncComposerControlsForActiveThread(): void {
-  const busy = Boolean(activeThreadStreams.get(activeThreadId));
+  const stream = activeThreadStreams.get(activeThreadId);
+  const busy = Boolean(stream);
   const sendBtn = document.getElementById('btn-send') as HTMLButtonElement | null;
   if (sendBtn) {
-    sendBtn.disabled = false;
+    sendBtn.disabled = !busy && (voiceRecordingActive || !!voiceAsr);
     sendBtn.type = busy ? 'button' : 'submit';
     sendBtn.classList.toggle('is-stop', busy);
     sendBtn.textContent = busy ? '■' : '↑';
     sendBtn.setAttribute('aria-label', busy ? '终止当前回复' : '发送');
     sendBtn.title = busy ? '点击终止当前回复 (Esc)' : '发送';
+    sendBtn.hidden = isMobileViewport() && composerVoiceMode && !busy;
   }
   const h5StopBtn = document.getElementById('btn-h5-stop') as HTMLButtonElement | null;
   if (h5StopBtn) {
     h5StopBtn.hidden = !busy;
   }
+  const pttBtn = document.getElementById('btn-voice-ptt') as HTMLButtonElement | null;
+  if (pttBtn && !voiceRecordingActive) {
+    pttBtn.disabled = busy || !!voiceAsr;
+    const pttLabel = document.getElementById('voice-ptt-label');
+    if (pttLabel) {
+      pttLabel.textContent = busy ? (stream?.thinkingLabel || '处理中…') : '按住说话';
+    }
+  }
+  const voiceModeBtn = document.getElementById('btn-voice-mode') as HTMLButtonElement | null;
+  if (voiceModeBtn && !voiceRecordingActive) {
+    voiceModeBtn.disabled = busy || !!voiceAsr;
+  }
   for (const chip of document.querySelectorAll<HTMLButtonElement>('.starter-chip')) {
-    chip.disabled = busy;
+    chip.disabled = busy || voiceRecordingActive || !!voiceAsr;
+  }
+}
+
+function voicePlayIconSvg(playing: boolean): string {
+  if (playing) {
+    return `<svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="3.25" y="3.25" width="9.5" height="9.5" rx="1.75"></rect></svg>`;
+  }
+  return `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6.25h2.6L8.75 3.2v9.6L5.1 9.75H2.5a.75.75 0 0 1-.75-.75V7a.75.75 0 0 1 .75-.75Z"></path><path d="M11.2 5.4a3.6 3.6 0 0 1 0 5.2"></path><path d="M13.1 3.7a6 6 0 0 1 0 8.6"></path></svg>`;
+}
+
+function buildVoiceBarInnerHtml(durationMs: number, playing: boolean): string {
+  return `
+    ${voicePlayIconSvg(playing)}
+    <span class="voice-wave-bars" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></span>
+    <span class="voice-bar-dur">${escapeHtml(formatVoiceDuration(durationMs))}</span>
+  `;
+}
+
+function buildUserVoiceRowHtml(
+  itemKey: string,
+  opts: {
+    clipId: string | null;
+    durationMs: number;
+    transcript: string | null;
+    attHtml?: string;
+  },
+): string {
+  const playKey = opts.clipId ? `clip:${opts.clipId}` : '';
+  const playing = Boolean(playKey && voicePlayer.isPlaying(playKey));
+  const barHtml = opts.clipId
+    ? `<button type="button" class="voice-bar-btn ${playing ? 'is-playing' : ''}" data-voice-play-clip="${escapeHtml(opts.clipId)}" aria-label="${playing ? '停止播放语音' : `播放语音 ${formatVoiceDuration(opts.durationMs)}`}">${buildVoiceBarInnerHtml(opts.durationMs, playing)}</button>`
+    : `<div class="voice-bar-static">${voicePlayIconSvg(false)}<span>语音 · ${escapeHtml(formatVoiceDuration(opts.durationMs))}</span></div>`;
+
+  const textHtml = opts.transcript
+      ? `<div class="voice-transcript-text">${escapeHtml(opts.transcript)}</div>`
+      : '';
+
+  return `
+    <div class="msg-row user" data-item-key="${escapeHtml(itemKey)}">
+      <div class="msg-user-bubble has-voice">
+        ${opts.attHtml || ''}
+        ${barHtml}
+        ${textHtml}
+      </div>
+    </div>
+  `;
+}
+
+function buildAssistantVoiceBtnContent(msgId: string): {
+  label: string;
+  playing: boolean;
+  loading: boolean;
+  blocked: boolean;
+  html: string;
+} {
+  const playing = voicePlayer.isPlaying(`msg:${msgId}`);
+  const loading = voiceLoadingMsgIds.has(msgId);
+  const blocked = voiceBlockedMsgIds.has(msgId);
+  const cached = assistantTtsCache.get(msgId);
+
+  let label = '播报';
+  if (loading) {
+    label = '合成中';
+  } else if (playing) {
+    label = '停止';
+  } else if (blocked) {
+    label = '点此播报';
+  } else if (cached?.playedOnce) {
+    label = '重播';
+  }
+
+  const barsHtml = playing
+    ? `<span class="voice-wave-bars" aria-hidden="true"><span></span><span></span><span></span></span>`
+    : '';
+  return {
+    label,
+    playing,
+    loading,
+    blocked,
+    html: `${voicePlayIconSvg(playing)}${barsHtml}<span>${escapeHtml(label)}</span>`,
+  };
+}
+
+function buildAssistantVoiceActionHtml(msgId: string): string {
+  const stateInfo = buildAssistantVoiceBtnContent(msgId);
+  const cls = [
+    'msg-voice-btn',
+    stateInfo.playing ? 'is-playing' : '',
+    stateInfo.blocked ? 'is-blocked' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  return `
+    <div class="msg-voice-actions">
+      <button
+        type="button"
+        class="${cls}"
+        data-voice-play-msg="${escapeHtml(msgId)}"
+        aria-label="${escapeHtml(stateInfo.label)}此条回复"
+        ${stateInfo.loading ? 'disabled' : ''}
+      >${stateInfo.html}</button>
+    </div>
+  `;
+}
+
+function patchVoiceButtonsInPlace(): void {
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-voice-play-clip]')) {
+    const clipId = btn.dataset.voicePlayClip;
+    if (!clipId) continue;
+    const clip = userVoiceClips.get(clipId);
+    const playing = voicePlayer.isPlaying(`clip:${clipId}`);
+    btn.classList.toggle('is-playing', playing);
+    const durMs = clip?.durationMs ?? 1000;
+    btn.setAttribute('aria-label', playing ? '停止播放语音' : `播放语音 ${formatVoiceDuration(durMs)}`);
+    btn.innerHTML = buildVoiceBarInnerHtml(durMs, playing);
+  }
+
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-voice-play-msg]')) {
+    const msgId = btn.dataset.voicePlayMsg;
+    if (!msgId) continue;
+    const info = buildAssistantVoiceBtnContent(msgId);
+    btn.classList.toggle('is-playing', info.playing);
+    btn.classList.toggle('is-blocked', info.blocked);
+    btn.disabled = info.loading;
+    btn.setAttribute('aria-label', `${info.label}此条回复`);
+    btn.innerHTML = info.html;
+  }
+}
+
+function applyVoiceModeUi(): void {
+  const mobile = isMobileViewport();
+  if (!mobile && composerVoiceMode) {
+    composerVoiceMode = false;
+  }
+  const showPttBar = mobile && composerVoiceMode;
+  const form = document.getElementById('dispatch-form');
+  const toggleBtn = document.getElementById('btn-voice-mode') as HTMLButtonElement | null;
+  const micIcon = toggleBtn?.querySelector<SVGElement>('.icon-mic');
+  const kbIcon = toggleBtn?.querySelector<SVGElement>('.icon-keyboard');
+  const modeLabel = document.getElementById('voice-mode-label');
+  const input = document.getElementById('dispatch-input') as HTMLTextAreaElement | null;
+  const pttBtn = document.getElementById('btn-voice-ptt') as HTMLButtonElement | null;
+
+  form?.classList.toggle('is-voice-mode', showPttBar);
+  if (toggleBtn) {
+    const pressed = showPttBar || (!mobile && voiceRecordingActive);
+    toggleBtn.setAttribute('aria-pressed', String(pressed));
+    if (mobile) {
+      toggleBtn.setAttribute('aria-label', showPttBar ? '切换键盘输入' : '切换语音输入');
+      toggleBtn.title = showPttBar ? '键盘输入' : '语音输入';
+    } else {
+      toggleBtn.setAttribute('aria-label', voiceRecordingActive ? '结束录音并转写' : '点击或按住语音输入');
+      toggleBtn.title = voiceRecordingActive ? '点击转写' : '点击或按住语音输入';
+    }
+  }
+  if (micIcon) micIcon.toggleAttribute('hidden', showPttBar);
+  if (kbIcon) kbIcon.toggleAttribute('hidden', !showPttBar);
+  if (modeLabel) modeLabel.textContent = showPttBar ? '键盘' : '语音';
+  if (input) {
+    input.hidden = showPttBar;
+  }
+  if (pttBtn) {
+    pttBtn.hidden = !showPttBar;
+  }
+  syncComposerControlsForActiveThread();
+}
+
+function stopVoiceTimers(): void {
+  if (voiceHudTimerId !== null) {
+    clearInterval(voiceHudTimerId);
+    voiceHudTimerId = null;
+  }
+  if (voiceHoldHintTimerId !== null) {
+    clearTimeout(voiceHoldHintTimerId);
+    voiceHoldHintTimerId = null;
+  }
+}
+
+function updateVoiceHudUi(): void {
+  const hud = document.getElementById('voice-ptt-hud');
+  const timerEl = document.getElementById('voice-hud-timer');
+  const hintEl = document.getElementById('voice-hud-hint');
+  const actionsEl = document.getElementById('voice-hud-actions');
+  const pttBtn = document.getElementById('btn-voice-ptt');
+  const pttLabel = document.getElementById('voice-ptt-label');
+  const modeBtn = document.getElementById('btn-voice-mode');
+  const form = document.getElementById('dispatch-form');
+
+  const recognizing = !!voiceAsr;
+  hud?.classList.toggle('is-recognizing', recognizing);
+  document.getElementById('btn-voice-cancel')?.setAttribute('aria-label', recognizing ? '取消识别' : '取消录音');
+  if (!voiceRecordingActive) {
+    lastVoiceHudHint = '';
+    if (hud) {
+      hud.hidden = !recognizing;
+      hud.classList.remove('is-cancelling');
+      hud.classList.toggle('has-actions', recognizing);
+      if (recognizing && hintEl) hintEl.textContent = '语音识别中…';
+    }
+    if (actionsEl) {
+      actionsEl.hidden = !recognizing;
+    }
+    if (pttBtn) {
+      pttBtn.classList.remove('is-recording', 'is-cancelling');
+    }
+    if (modeBtn) {
+      modeBtn.classList.remove('is-recording');
+    }
+    if (form) {
+      form.classList.remove('is-voice-recording');
+    }
+    applyVoiceModeUi();
+    if (pttLabel && !activeThreadStreams.get(activeThreadId)) {
+      pttLabel.textContent = '按住说话';
+    }
+    return;
+  }
+
+  const elapsed = voiceRecorderReady ? Math.max(0, Date.now() - voiceStartedAt) : 0;
+  const showActions = voiceRecordingMode === 'desktop-click';
+  let hintText = '上滑取消';
+  if (!voiceRecorderReady) {
+    hintText = '正在开启麦克风…';
+  } else if (voiceCancelling) {
+    hintText = '松开取消';
+  } else if (voiceRecordingMode === 'desktop-click') {
+    hintText = '录音中 · Esc 取消';
+  } else if (voiceRecordingMode === 'desktop-hold') {
+    hintText = '松开转写 · 上滑取消';
+  }
+
+  if (hud) {
+    hud.hidden = false;
+    hud.classList.toggle('is-cancelling', voiceCancelling);
+    hud.classList.toggle('has-actions', showActions);
+  }
+  if (actionsEl) {
+    actionsEl.hidden = !showActions;
+  }
+  if (timerEl) {
+    timerEl.textContent = formatRecordingTimer(elapsed);
+  }
+  if (hintEl && hintText !== lastVoiceHudHint) {
+    lastVoiceHudHint = hintText;
+    hintEl.textContent = hintText;
+  }
+  if (modeBtn) {
+    modeBtn.classList.toggle('is-recording', voiceRecordingMode !== 'ptt');
+    if (voiceRecordingMode !== 'ptt') {
+      modeBtn.setAttribute('aria-pressed', 'true');
+      modeBtn.setAttribute('aria-label', '结束录音并转写');
+      modeBtn.title = '点击转写';
+    }
+  }
+  if (form) {
+    form.classList.add('is-voice-recording');
+  }
+  if (pttBtn && voiceRecordingMode === 'ptt') {
+    pttBtn.classList.add('is-recording');
+    pttBtn.classList.toggle('is-cancelling', voiceCancelling);
+  }
+  if (pttLabel && voiceRecordingMode === 'ptt') {
+    pttLabel.textContent = voiceCancelling ? '松开取消' : '松开转写';
+  }
+}
+
+async function fetchAndPlayAssistantTts(
+  msg: ThreadMessageRecord,
+  opts: { autoplay?: boolean } = {},
+): Promise<void> {
+  const msgId = msg.messageId;
+  const playKey = `msg:${msgId}`;
+  const session = ++voiceSession;
+
+  if (!opts.autoplay && voicePlayer.isPlaying(playKey)) {
+    voicePlayer.stop();
+    return;
+  }
+
+  const existing = assistantTtsCache.get(msgId);
+  if (existing && (existing.audioBase64 || existing.objectUrl)) {
+    voiceBlockedMsgIds.delete(msgId);
+    const res = await voicePlayer.play({
+      key: playKey,
+      audioBase64: existing.audioBase64,
+      objectUrl: existing.objectUrl,
+      mimeType: existing.mimeType,
+    });
+    if (res.started) {
+      existing.playedOnce = true;
+    } else if (res.autoplayBlocked) {
+      voiceBlockedMsgIds.add(msgId);
+    } else if (res.error) {
+      showBannerError(res.error);
+    }
+    patchVoiceButtonsInPlace();
+    return;
+  }
+
+  if (voiceLoadingMsgIds.has(msgId)) return;
+  voiceLoadingMsgIds.add(msgId);
+  voiceBlockedMsgIds.delete(msgId);
+  patchVoiceButtonsInPlace();
+
+  try {
+    let entry: AssistantTtsCache | null = null;
+    let fallbackSpokenText = msg.contentMd;
+
+    // 1. Primary Hub TTS endpoint (supports JSON audioBase64 or binary audio/*)
+    const ttsRes = await apiFetch('/api/v1/voice/tts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text: msg.contentMd,
+        messageId: msgId,
+        threadId: activeThreadId,
+      }),
+    }).catch(() => null);
+
+    if (ttsRes) {
+      if (ttsRes.ok) {
+        const contentType = ttsRes.headers.get('content-type') || '';
+        if (contentType.startsWith('audio/')) {
+          const blob = await ttsRes.blob();
+          if (blob.size > 0) {
+            entry = {
+              objectUrl: URL.createObjectURL(blob),
+              mimeType: contentType,
+              spokenText: msg.contentMd,
+              playedOnce: false,
+            };
+          }
+        } else {
+          const data = (await ttsRes.json().catch(() => ({}))) as {
+            audioBase64?: string | null;
+            mimeType?: string;
+            audioMimeType?: string;
+            spokenText?: string;
+            cleanText?: string;
+          };
+          if (data.spokenText) fallbackSpokenText = data.spokenText;
+          if (data.audioBase64) {
+            entry = {
+              audioBase64: data.audioBase64,
+              mimeType: data.mimeType || data.audioMimeType || 'audio/mpeg',
+              spokenText: data.spokenText || data.cleanText || msg.contentMd,
+              playedOnce: false,
+            };
+          }
+        }
+      } else {
+        const errData = (await ttsRes.json().catch(() => ({}))) as { spokenText?: string };
+        if (errData.spokenText) fallbackSpokenText = errData.spokenText;
+      }
+    }
+
+    if (session !== voiceSession) {
+      if (entry?.objectUrl) URL.revokeObjectURL(entry.objectUrl);
+      return;
+    }
+    // 2. Fallback to task-scoped TTS endpoint if linked to a task
+    const linkedTaskId =
+      (typeof msg.meta?.taskId === 'string' && msg.meta.taskId) ||
+      (isTaskThread() ? activeThreadId : '');
+    if (!entry && linkedTaskId) {
+      const taskTtsRes = await apiFetch(`/api/v1/tasks/${encodeURIComponent(linkedTaskId)}/tts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      }).catch(() => null);
+      if (taskTtsRes && taskTtsRes.ok) {
+        const data = (await taskTtsRes.json().catch(() => ({}))) as {
+          audioBase64?: string | null;
+          mimeType?: string;
+          spokenText?: string;
+        };
+        if (data.audioBase64) {
+          entry = {
+            audioBase64: data.audioBase64,
+            mimeType: data.mimeType || 'audio/mpeg',
+            spokenText: data.spokenText || msg.contentMd,
+            playedOnce: false,
+          };
+        }
+      }
+    }
+
+    if (session !== voiceSession) return;
+    if (entry) {
+      assistantTtsCache.set(msgId, entry);
+      const playRes = await voicePlayer.play({
+        key: playKey,
+        audioBase64: entry.audioBase64,
+        objectUrl: entry.objectUrl,
+        mimeType: entry.mimeType,
+      });
+      if (playRes.started) {
+        entry.playedOnce = true;
+      } else if (playRes.autoplayBlocked) {
+        voiceBlockedMsgIds.add(msgId);
+      } else if (playRes.error) {
+        showBannerError(playRes.error);
+      }
+      return;
+    }
+
+    // 3. Last-resort browser Web Speech API fallback (cleaned with 四不讲 sanitizer)
+    const fallbackRes = voicePlayer.playSpeechFallback(playKey, fallbackSpokenText);
+    if (!fallbackRes.started) {
+      showBannerError(fallbackRes.error || '语音播报暂不可用，请检查服务端 TTS 配置');
+    }
+  } finally {
+    voiceLoadingMsgIds.delete(msgId);
+    patchVoiceButtonsInPlace();
+  }
+}
+
+function cancelVoiceInput(): void {
+  if (voiceRecordingActive) void finishVoiceRecording(true);
+  if (voiceAsr) {
+    voiceAsr.abort();
+    voiceAsr = null;
+    updateVoiceHudUi();
+    announceScreenReader('已取消语音识别');
+  }
+}
+
+async function beginVoiceRecording(
+  mode: 'ptt' | 'desktop-hold' | 'desktop-click',
+  clientY: number,
+  pointerId: number | null,
+): Promise<void> {
+  if (stoppingRecorder || voiceAsr || voiceRecordingActive || getActiveStreamForThread(activeThreadId)) return;
+  voiceSession++;
+  clearBannerError();
+  voicePlayer.stop();
+  voiceRecordingActive = true;
+  syncComposerControlsForActiveThread();
+  voiceRecordingMode = mode;
+  voiceRecorderReady = false;
+  voiceCancelling = false;
+  voicePointerId = pointerId;
+  voiceStartY = clientY;
+  voiceStartedAt = Date.now();
+  updateVoiceHudUi();
+  stopVoiceTimers();
+  voiceHudTimerId = window.setInterval(updateVoiceHudUi, 150);
+
+  try {
+    await voiceRecorder.start({
+      maxDurationMs: PTT_MAX_DURATION_MS,
+      onReady: () => {
+        if (!voiceRecordingActive) return;
+        voiceRecorderReady = true;
+        voiceStartedAt = Date.now();
+        updateVoiceHudUi();
+      },
+      onMaxDurationReached: () => {
+        void finishVoiceRecording(false);
+      },
+    });
+  } catch (err) {
+    voiceRecordingActive = false;
+    voiceRecorderReady = false;
+    voiceCancelling = false;
+    voicePointerId = null;
+    voiceKeyActive = false;
+    stopVoiceTimers();
+    updateVoiceHudUi();
+    showBannerError(describeMicError(err, window.isSecureContext));
+  }
+}
+
+async function finishVoiceRecording(cancelled: boolean): Promise<void> {
+  if (!voiceRecordingActive) return;
+  const elapsedMs = voiceRecorderReady
+    ? Math.max(voiceRecorder.elapsedMs, Date.now() - voiceStartedAt)
+    : 0;
+  const wasClickMode = voiceRecordingMode === 'desktop-click';
+  voiceRecordingActive = false;
+  voiceRecorderReady = false;
+  voiceCancelling = false;
+  voicePointerId = null;
+  voiceKeyActive = false;
+  stopVoiceTimers();
+  updateVoiceHudUi();
+
+  const decision = evaluatePttRelease(elapsedMs, cancelled);
+  if (decision === 'cancel') {
+    voiceRecorder.cancel();
+    announceScreenReader('已取消语音录制');
+    return;
+  }
+  if (decision === 'too_short') {
+    voiceRecorder.cancel();
+    showBannerError(wasClickMode ? '录音时间太短，请重新点击录音' : '说话时间太短，请按住说话');
+    return;
+  }
+
+  const recordingThread = activeThreadId;
+  const controller = new AbortController();
+  voiceAsr = controller;
+  composerVoiceMode = false;
+  clearBannerError();
+  updateVoiceHudUi();
+  const input = document.getElementById('dispatch-input') as HTMLTextAreaElement;
+  try {
+    stoppingRecorder = true;
+    const clip = await voiceRecorder.stop().finally(() => { stoppingRecorder = false; });
+    if (controller.signal.aborted || recordingThread !== activeThreadId) return;
+    if (!clip) throw new Error('录音为空，请重试');
+    await transcribeIntoDraft(clip, input, apiFetch, controller.signal);
+    if (!controller.signal.aborted) dictatedDraft = true;
+  } catch (error) {
+    if (!controller.signal.aborted) {
+      showBannerError(error instanceof Error ? error.message : '语音识别失败，请重试');
+    }
+  } finally {
+    if (voiceAsr === controller) {
+      voiceAsr = null;
+      updateVoiceHudUi();
+    }
   }
 }
 
@@ -1233,7 +1847,7 @@ function isMobileViewport(): boolean {
   return window.matchMedia('(max-width: 820px)').matches;
 }
 
-function setMobileComposerOpen(open: boolean, opts: { focus?: boolean } = {}): void {
+function setMobileComposerOpen(open: boolean, opts: { focus?: boolean; voiceMode?: boolean } = {}): void {
   const wrap = document.getElementById('composer-wrap');
   const stage = document.querySelector('.stage');
   const fabBtn = document.getElementById('btn-h5-open-composer');
@@ -1241,14 +1855,26 @@ function setMobileComposerOpen(open: boolean, opts: { focus?: boolean } = {}): v
   if (!wrap || !stage) return;
 
   const effectiveOpen = isMobileViewport() ? open : false;
+  if (!effectiveOpen && isMobileViewport()) {
+    cancelVoiceInput();
+  }
+  if (effectiveOpen && typeof opts.voiceMode === 'boolean') {
+    composerVoiceMode = opts.voiceMode;
+  } else if (!effectiveOpen && isMobileViewport()) {
+    composerVoiceMode = false;
+  }
+
   wrap.classList.toggle('is-mobile-open', effectiveOpen);
   stage.classList.toggle('h5-composer-open', effectiveOpen);
   fabBtn?.setAttribute('aria-expanded', String(effectiveOpen));
+  applyVoiceModeUi();
 
   if (effectiveOpen) {
     syncComposerControlsForActiveThread();
-    if (opts.focus && input) {
+    if (opts.focus && !composerVoiceMode && input) {
       requestAnimationFrame(() => input.focus());
+    } else if (opts.focus && composerVoiceMode) {
+      requestAnimationFrame(() => (document.getElementById('btn-voice-ptt') as HTMLButtonElement | null)?.focus());
     }
   } else if (isMobileViewport() && document.activeElement === input) {
     input?.blur();
@@ -1866,6 +2492,7 @@ function scheduleBackgroundPrefetch(): void {
 }
 
 function startNewConversation(): void {
+  leaveVoiceThread();
   threadSwitchSeq++;
   threadLoadingSkeleton = false;
   activeThreadId = generateConvId();
@@ -1911,6 +2538,7 @@ function autoSyncInspectorForTask(threadId: string): void {
 async function selectThread(threadId: string): Promise<void> {
   const seq = ++threadSwitchSeq;
   const changed = activeThreadId !== threadId;
+  if (changed) leaveVoiceThread();
   activeThreadId = threadId;
   if (changed) setReplyTargetTask(null);
   clearBannerError();
@@ -3447,15 +4075,48 @@ function renderMessages(opts: { forceScrollBottom?: boolean } = {}): void {
     if (msg.role === 'user') {
       const msgAttachments = extractMessageAttachments(msg.meta);
       const attHtml = buildMessageAttachmentsHtml(msgAttachments);
-      const textHtml = msg.contentMd ? `<div>${escapeHtml(msg.contentMd)}</div>` : '';
-      keyedItems.push({
-        key: msgKey,
-        html: `
-          <div class="msg-row user" data-item-key="${escapeHtml(msgKey)}">
-            <div class="msg-user-bubble">${attHtml}${textHtml}</div>
-          </div>
-        `,
-      });
+      const localClip = userVoiceClips.get(msg.messageId);
+      const metaAudioBase64 =
+        typeof msg.meta?.audioBase64 === 'string' && msg.meta.audioBase64
+          ? String(msg.meta.audioBase64)
+          : '';
+      const metaDurationMs =
+        typeof msg.meta?.voiceDurationMs === 'number' && msg.meta.voiceDurationMs > 0
+          ? Number(msg.meta.voiceDurationMs)
+          : 0;
+      const isVoiceMeta =
+        msg.meta?.inputModality === 'audio' || metaDurationMs > 0 || Boolean(metaAudioBase64);
+
+      if (!localClip && metaAudioBase64) {
+        userVoiceClips.set(msg.messageId, {
+          audioBase64: metaAudioBase64,
+          mimeType: String(msg.meta?.voiceMimeType || 'audio/webm'),
+          durationMs: metaDurationMs || 1500,
+        });
+      }
+
+      const resolvedClip = userVoiceClips.get(msg.messageId);
+      if (resolvedClip || isVoiceMeta) {
+        keyedItems.push({
+          key: msgKey,
+          html: buildUserVoiceRowHtml(msgKey, {
+            clipId: resolvedClip ? msg.messageId : null,
+            durationMs: resolvedClip?.durationMs || metaDurationMs || 1500,
+            transcript: msg.contentMd,
+            attHtml,
+          }),
+        });
+      } else {
+        const textHtml = msg.contentMd ? `<div>${escapeHtml(msg.contentMd)}</div>` : '';
+        keyedItems.push({
+          key: msgKey,
+          html: `
+            <div class="msg-row user" data-item-key="${escapeHtml(msgKey)}">
+              <div class="msg-user-bubble">${attHtml}${textHtml}</div>
+            </div>
+          `,
+        });
+      }
       continue;
     }
 
@@ -3574,6 +4235,11 @@ function renderMessages(opts: { forceScrollBottom?: boolean } = {}): void {
       }
     }
 
+    const voiceActionHtml =
+      msg.messageId && msg.contentMd.trim()
+        ? buildAssistantVoiceActionHtml(msg.messageId)
+        : '';
+
     keyedItems.push({
       key: msgKey,
       html: `
@@ -3585,6 +4251,7 @@ function renderMessages(opts: { forceScrollBottom?: boolean } = {}): void {
             ${renderMarkdown(msg.contentMd)}
             ${turnArtifactsHtml}
             ${extraCard}
+            ${voiceActionHtml}
           </div>
         </div>
       `,
@@ -5638,7 +6305,10 @@ async function init(): Promise<void> {
     setMobileSidebarOpen(false);
   });
   document.getElementById('btn-h5-open-composer')?.addEventListener('click', () => {
-    setMobileComposerOpen(true, { focus: true });
+    setMobileComposerOpen(true, { focus: true, voiceMode: false });
+  });
+  document.getElementById('btn-h5-voice-fab')?.addEventListener('click', () => {
+    setMobileComposerOpen(true, { focus: true, voiceMode: true });
   });
   document.getElementById('btn-h5-close-composer')?.addEventListener('click', () => {
     setMobileComposerOpen(false);
@@ -5735,6 +6405,7 @@ async function init(): Promise<void> {
     const chip = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-prompt]');
     if (!chip?.dataset.prompt) return;
     const inp = document.getElementById('dispatch-input') as HTMLTextAreaElement;
+    dictatedDraft = false;
     inp.value = chip.dataset.prompt;
     (document.getElementById('dispatch-form') as HTMLFormElement).requestSubmit();
   });
@@ -6453,6 +7124,11 @@ async function init(): Promise<void> {
 
   document.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape') {
+      if (voiceRecordingActive || voiceAsr) {
+        ev.preventDefault();
+        cancelVoiceInput();
+        return;
+      }
       const sidebar = document.getElementById('sidebar');
       if (sidebar?.classList.contains('open')) {
         ev.preventDefault();
@@ -6478,8 +7154,219 @@ async function init(): Promise<void> {
           cancelActiveInboundGeneration(activeThreadId);
         }
       }
+    } else if (
+      ev.key === 'Enter' &&
+      !ev.shiftKey &&
+      voiceRecordingActive &&
+      voiceRecordingMode === 'desktop-click'
+    ) {
+      const activeEl = document.activeElement as HTMLElement | null;
+      const inEditable = activeEl?.tagName === 'INPUT' || activeEl?.tagName === 'TEXTAREA';
+      const isCancelBtn = activeEl?.id === 'btn-voice-cancel';
+      const anyDialogOpen = Array.from(document.querySelectorAll<HTMLDialogElement>('dialog')).some(
+        (d) => d.open,
+      );
+      if (!inEditable && !isCancelBtn && !anyDialogOpen) {
+        ev.preventDefault();
+        void finishVoiceRecording(false);
+      }
     }
   });
+
+  // Unified Desktop Web (Click / Press-and-Hold) & Mobile H5 (PTT + Slide-up Cancel) Voice Input
+  const voiceModeBtn = document.getElementById('btn-voice-mode') as HTMLButtonElement | null;
+  const pttBtn = document.getElementById('btn-voice-ptt') as HTMLButtonElement | null;
+  const voiceCancelBtn = document.getElementById('btn-voice-cancel') as HTMLButtonElement | null;
+  const voiceFinishBtn = document.getElementById('btn-voice-finish') as HTMLButtonElement | null;
+  applyVoiceModeUi();
+
+  window.matchMedia('(max-width: 820px)').addEventListener('change', () => {
+    applyVoiceModeUi();
+  });
+
+  voiceCancelBtn?.addEventListener('click', cancelVoiceInput);
+
+  voiceFinishBtn?.addEventListener('click', () => {
+    void finishVoiceRecording(false);
+  });
+
+  if (voiceModeBtn) {
+    let desktopWasRecordingOnDown = false;
+    let suppressNextVoiceClick = false;
+
+    voiceModeBtn.addEventListener('contextmenu', (ev) => {
+      if (!isMobileViewport()) ev.preventDefault();
+    });
+
+    voiceModeBtn.addEventListener('pointerdown', (ev) => {
+      if (isMobileViewport()) return;
+      if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+      if (getActiveStreamForThread(activeThreadId)) return;
+      ev.preventDefault();
+      suppressNextVoiceClick = true;
+
+      if (voiceRecordingActive) {
+        desktopWasRecordingOnDown = true;
+        return;
+      }
+      desktopWasRecordingOnDown = false;
+      try {
+        voiceModeBtn.setPointerCapture(ev.pointerId);
+      } catch {
+        // Ignore pointer capture errors on synthetic events
+      }
+      void beginVoiceRecording('desktop-hold', ev.clientY, ev.pointerId);
+    });
+
+    voiceModeBtn.addEventListener('pointermove', (ev) => {
+      if (isMobileViewport()) return;
+      if (!voiceRecordingActive || voiceRecordingMode !== 'desktop-hold' || ev.pointerId !== voicePointerId) {
+        return;
+      }
+      const nextCancel = computePttCancelState(voiceStartY, ev.clientY, voiceCancelling);
+      if (nextCancel !== voiceCancelling) {
+        voiceCancelling = nextCancel;
+        updateVoiceHudUi();
+      }
+    });
+
+    voiceModeBtn.addEventListener('pointerup', (ev) => {
+      if (isMobileViewport()) return;
+      try {
+        if (voiceModeBtn.hasPointerCapture(ev.pointerId)) {
+          voiceModeBtn.releasePointerCapture(ev.pointerId);
+        }
+      } catch {
+        // Ignore
+      }
+      if (desktopWasRecordingOnDown) {
+        desktopWasRecordingOnDown = false;
+        void finishVoiceRecording(false);
+        return;
+      }
+      if (!voiceRecordingActive || voiceRecordingMode !== 'desktop-hold' || ev.pointerId !== voicePointerId) {
+        return;
+      }
+      const releaseAction = resolveDesktopMicRelease({
+        recorderReady: voiceRecorderReady,
+        elapsedMs: voiceRecorderReady ? Math.max(voiceRecorder.elapsedMs, Date.now() - voiceStartedAt) : 0,
+        cancelled: voiceCancelling,
+        holdThresholdMs: DESKTOP_HOLD_THRESHOLD_MS,
+      });
+      if (releaseAction === 'cancel') {
+        void finishVoiceRecording(true);
+      } else if (releaseAction === 'transcribe') {
+        void finishVoiceRecording(false);
+      } else {
+        voiceRecordingMode = 'desktop-click';
+        voicePointerId = null;
+        voiceCancelling = false;
+        updateVoiceHudUi();
+      }
+    });
+
+    voiceModeBtn.addEventListener('pointercancel', (ev) => {
+      if (isMobileViewport()) return;
+      desktopWasRecordingOnDown = false;
+      if (voiceRecordingActive && voiceRecordingMode === 'desktop-hold' && ev.pointerId === voicePointerId) {
+        void finishVoiceRecording(true);
+      }
+    });
+
+    voiceModeBtn.addEventListener('click', (ev) => {
+      if (!isMobileViewport()) {
+        if (suppressNextVoiceClick) {
+          suppressNextVoiceClick = false;
+          return;
+        }
+        // Keyboard Enter/Space activation on desktop mic button toggles click-to-record
+        if (voiceRecordingActive) {
+          void finishVoiceRecording(false);
+        } else {
+          void beginVoiceRecording('desktop-click', 0, null);
+        }
+        return;
+      }
+
+      // Mobile H5: toggle between keyboard textarea and full-width PTT button
+      if (voiceRecordingActive) {
+        void finishVoiceRecording(true);
+      }
+      composerVoiceMode = !composerVoiceMode;
+      clearBannerError();
+      applyVoiceModeUi();
+      if (composerVoiceMode) {
+        pttBtn?.focus();
+      } else {
+        (document.getElementById('dispatch-input') as HTMLTextAreaElement | null)?.focus();
+      }
+      void ev;
+    });
+  }
+
+  if (pttBtn) {
+    pttBtn.addEventListener('contextmenu', (ev) => {
+      ev.preventDefault();
+    });
+
+    pttBtn.addEventListener('pointerdown', (ev) => {
+      if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+      if (getActiveStreamForThread(activeThreadId) || voiceRecordingActive) return;
+      ev.preventDefault();
+      try {
+        pttBtn.setPointerCapture(ev.pointerId);
+      } catch {
+        // Ignore pointer capture errors on synthetic events
+      }
+      void beginVoiceRecording('ptt', ev.clientY, ev.pointerId);
+    });
+
+    pttBtn.addEventListener('pointermove', (ev) => {
+      if (!voiceRecordingActive || voiceRecordingMode !== 'ptt' || ev.pointerId !== voicePointerId) return;
+      const nextCancel = computePttCancelState(voiceStartY, ev.clientY, voiceCancelling);
+      if (nextCancel !== voiceCancelling) {
+        voiceCancelling = nextCancel;
+        updateVoiceHudUi();
+      }
+    });
+
+    pttBtn.addEventListener('pointerup', (ev) => {
+      if (!voiceRecordingActive || voiceRecordingMode !== 'ptt' || ev.pointerId !== voicePointerId) return;
+      try {
+        if (pttBtn.hasPointerCapture(ev.pointerId)) {
+          pttBtn.releasePointerCapture(ev.pointerId);
+        }
+      } catch {
+        // Ignore
+      }
+      void finishVoiceRecording(voiceCancelling);
+    });
+
+    pttBtn.addEventListener('pointercancel', (ev) => {
+      if (!voiceRecordingActive || voiceRecordingMode !== 'ptt' || ev.pointerId !== voicePointerId) return;
+      void finishVoiceRecording(true);
+    });
+
+    pttBtn.addEventListener('keydown', (ev) => {
+      if ((ev.key === ' ' || ev.key === 'Enter') && !ev.repeat) {
+        ev.preventDefault();
+        if (!voiceRecordingActive && !getActiveStreamForThread(activeThreadId)) {
+          voiceKeyActive = true;
+          void beginVoiceRecording('ptt', 0, null);
+        }
+      } else if (ev.key === 'Escape' && voiceRecordingActive) {
+        ev.preventDefault();
+        void finishVoiceRecording(true);
+      }
+    });
+
+    pttBtn.addEventListener('keyup', (ev) => {
+      if ((ev.key === ' ' || ev.key === 'Enter') && voiceKeyActive) {
+        ev.preventDefault();
+        void finishVoiceRecording(false);
+      }
+    });
+  }
 
   // Image Attachment Picker (native <label> + overlay <input type="file"> for 100% iOS/Android H5 compatibility), Paste & Drag-and-Drop
   const imageInput = document.getElementById('composer-image-input') as HTMLInputElement | null;
@@ -6530,6 +7417,9 @@ async function init(): Promise<void> {
 
   // Auto-resize Composer, Full-Card Click-to-Focus & IME-safe Enter Submit
   const dispatchInput = document.getElementById('dispatch-input') as HTMLTextAreaElement;
+  dispatchInput.addEventListener('input', () => {
+    if (!dispatchInput.value.trim()) dictatedDraft = false;
+  });
   dispatchInput.addEventListener('paste', (ev) => {
     const items = ev.clipboardData?.items;
     if (!items) return;
@@ -6570,7 +7460,7 @@ async function init(): Promise<void> {
   document.getElementById('dispatch-form')?.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const originThreadId = activeThreadId;
-    if (getActiveStreamForThread(originThreadId)) return;
+    if (voiceRecordingActive || voiceAsr || getActiveStreamForThread(originThreadId)) return;
     const text = dispatchInput.value.trim();
     if (pendingComposerAttachments.some((a) => a.status === 'uploading')) {
       showBannerError('图片仍在上传中，请稍候片刻再发送');
@@ -6581,6 +7471,8 @@ async function init(): Promise<void> {
       .map((a) => a.attachment!);
     if (!text && readyAttachments.length === 0) return;
 
+    const fromVoice = dictatedDraft;
+    dictatedDraft = false;
     dispatchInput.value = '';
     if (!supportsFieldSizing) {
       dispatchInput.style.height = 'auto';
@@ -6598,7 +7490,16 @@ async function init(): Promise<void> {
     const reqId = `req_${Math.random().toString(36).slice(2, 11)}`;
     const abortCtrl = new AbortController();
     let resolvedThreadId = originThreadId;
-    const priorMessageCount = (threadCache.get(originThreadId)?.messages ?? activeMessages).length;
+    const priorMessagesSnapshot = threadCache.get(originThreadId)?.messages ?? activeMessages;
+    const priorMessageCount = priorMessagesSnapshot.length;
+    const beforeMsgIds = new Set(priorMessagesSnapshot.map((m) => m.messageId));
+    const playbackSession = voiceSession;
+    const pendingTextReplyKey = `pending_${reqId}`;
+    let textReplyAutoplayBlocked = false;
+    let textInboundReply: GatewayInboundVoiceReply | null = null;
+    if (fromVoice || /语音|念给我听|口头/.test(text)) {
+      voicePlayer.unlockForAutoplay();
+    }
     clearBannerError();
 
     const stream: ActiveThreadStream = {
@@ -6625,6 +7526,7 @@ async function init(): Promise<void> {
       sourceDeviceId: CLIENT_SOURCE.deviceId,
       conversationId: taskMode ? null : resolvedThreadId,
       inputModality: 'text',
+      sourceMeta: fromVoice ? { dictated: true } : undefined,
       text,
       attachmentIds: readyAttachments.map((a) => a.attachmentId),
       replyToTaskId: targetReplyTaskId,
@@ -6662,7 +7564,8 @@ async function init(): Promise<void> {
       }
 
       if (res.ok) {
-        const out = (await res.json()) as { conversationId?: string | null };
+        const out = (await res.json()) as GatewayInboundVoiceReply;
+        textInboundReply = out;
         if (!taskMode && out.conversationId) {
           const prevOriginId = resolvedThreadId;
           resolvedThreadId = out.conversationId;
@@ -6670,6 +7573,28 @@ async function init(): Promise<void> {
             activeThreadId = out.conversationId;
           }
           remapThreadStreamId(stream, out.conversationId);
+        }
+        if (out.outputModality === 'speak' && out.audioBase64) {
+          const mimeType = out.audioMimeType || 'audio/mpeg';
+          assistantTtsCache.set(pendingTextReplyKey, {
+            audioBase64: out.audioBase64,
+            mimeType,
+            spokenText: out.spokenText || out.textReply || '',
+            playedOnce: false,
+          });
+          if (playbackSession === voiceSession && activeThreadId === resolvedThreadId && !stream.userCancelled) {
+            const playRes = await voicePlayer.play({
+              key: `msg:${pendingTextReplyKey}`,
+              audioBase64: out.audioBase64,
+              mimeType,
+            });
+            const entry = assistantTtsCache.get(pendingTextReplyKey);
+            if (entry && playRes.started) entry.playedOnce = true;
+            if (playRes.autoplayBlocked) textReplyAutoplayBlocked = true;
+            if (playRes.error) showBannerError(playRes.error);
+          }
+        } else if (out.audioError && activeThreadId === resolvedThreadId) {
+          showBannerError(out.audioError);
         }
       } else if (!stream.userCancelled && !abortCtrl.signal.aborted) {
         const errBody = (await res.json().catch(() => ({}))) as { error?: string };
@@ -6686,6 +7611,7 @@ async function init(): Promise<void> {
       // Flush any buffered rAF delta, fetch persisted state & thread messages IN PARALLEL with a bounded timeout,
       // and ALWAYS release ONLY this thread's stream without disturbing any other thread the user switched to.
       let replyPersistedDespiteDrop = false;
+      let boundTextAssistantMsg: ThreadMessageRecord | null = null;
       try {
         if (activeThreadId === resolvedThreadId) {
           updateLiveStreamRowInPlace(true);
@@ -6726,6 +7652,19 @@ async function init(): Promise<void> {
           ) {
             replyPersistedDespiteDrop = true;
           }
+          boundTextAssistantMsg =
+            [...threadSnap.messages]
+              .reverse()
+              .find((m) => m.role === 'assistant' && !beforeMsgIds.has(m.messageId)) ?? null;
+          if (boundTextAssistantMsg && assistantTtsCache.has(pendingTextReplyKey)) {
+            const pendingTts = assistantTtsCache.get(pendingTextReplyKey)!;
+            assistantTtsCache.set(boundTextAssistantMsg.messageId, pendingTts);
+            assistantTtsCache.delete(pendingTextReplyKey);
+            voicePlayer.rekeyActive(`msg:${pendingTextReplyKey}`, `msg:${boundTextAssistantMsg.messageId}`);
+            if (textReplyAutoplayBlocked) {
+              voiceBlockedMsgIds.add(boundTextAssistantMsg.messageId);
+            }
+          }
           if (activeThreadId === resolvedThreadId) {
             activeMessages = threadSnap.messages;
             activeTaskMilestones = threadSnap.milestones;
@@ -6746,6 +7685,15 @@ async function init(): Promise<void> {
           renderMessages();
         }
         scheduleBackgroundPrefetch();
+      }
+      if (
+        boundTextAssistantMsg &&
+        textInboundReply?.outputModality === 'speak' &&
+        !textInboundReply.audioBase64 &&
+        !textInboundReply.audioError &&
+        (textInboundReply.spokenText || boundTextAssistantMsg.contentMd)
+      ) {
+        void fetchAndPlayAssistantTts(boundTextAssistantMsg, { autoplay: true });
       }
     }
   });
@@ -6782,6 +7730,40 @@ async function init(): Promise<void> {
     const lightboxBtn = target.closest<HTMLButtonElement>('[data-lightbox-src]');
     if (lightboxBtn?.dataset.lightboxSrc) {
       openImageLightbox(lightboxBtn.dataset.lightboxSrc, lightboxBtn.dataset.lightboxCaption || '');
+      return;
+    }
+    const voiceClipBtn = target.closest<HTMLButtonElement>('[data-voice-play-clip]');
+    if (voiceClipBtn?.dataset.voicePlayClip) {
+      voiceSession++;
+      const clipId = voiceClipBtn.dataset.voicePlayClip;
+      const playKey = `clip:${clipId}`;
+      voicePlayer.unlockForAutoplay();
+      if (voicePlayer.isPlaying(playKey)) {
+        voicePlayer.stop();
+        return;
+      }
+      const clip = userVoiceClips.get(clipId);
+      if (clip) {
+        const res = await voicePlayer.play({
+          key: playKey,
+          objectUrl: clip.objectUrl,
+          audioBase64: clip.audioBase64,
+          mimeType: clip.mimeType,
+        });
+        if (!res.started && res.error) {
+          showBannerError(res.error);
+        }
+      }
+      return;
+    }
+    const voiceMsgBtn = target.closest<HTMLButtonElement>('[data-voice-play-msg]');
+    if (voiceMsgBtn?.dataset.voicePlayMsg) {
+      const msgId = voiceMsgBtn.dataset.voicePlayMsg;
+      voicePlayer.unlockForAutoplay();
+      const msg = activeMessages.find((m) => m.messageId === msgId);
+      if (msg) {
+        void fetchAndPlayAssistantTts(msg);
+      }
       return;
     }
     const retryBtn = target.closest<HTMLButtonElement>('[data-retry-task]');
@@ -7426,6 +8408,28 @@ async function init(): Promise<void> {
 
   window.addEventListener('pagehide', () => {
     lastBackgroundedAt = Date.now();
+    stopVoiceTimers();
+    voiceAsr?.abort();
+    voiceRecorder.cancel();
+    voicePlayer.dispose();
+    for (const clip of userVoiceClips.values()) {
+      if (clip.objectUrl) {
+        try {
+          URL.revokeObjectURL(clip.objectUrl);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    for (const tts of assistantTtsCache.values()) {
+      if (tts.objectUrl) {
+        try {
+          URL.revokeObjectURL(tts.objectUrl);
+        } catch {
+          // ignore
+        }
+      }
+    }
     if (sseReconnectTimer !== null) {
       window.clearTimeout(sseReconnectTimer);
       sseReconnectTimer = null;

@@ -26,6 +26,7 @@ import {
   type DiffStatSummary,
   type DriverCapabilityDescriptor,
   type DriverTurnResult,
+  type EventResultParams,
   type InteractionResolveParams,
   type JsonRpcMessage,
   type NodeActiveTaskSnapshot,
@@ -132,7 +133,7 @@ export function isQuotaExhaustedError(message: string): boolean {
   return QUOTA_EXHAUSTED_PATTERNS.some((re) => re.test(message));
 }
 
-export const DVA_NODE_RUNTIME_VERSION = '0.2.3';
+export const DVA_NODE_RUNTIME_VERSION = '0.2.4';
 
 export class DvaNodeDaemon {
   public readonly drivers = new Map<string, AgentDriver>();
@@ -143,11 +144,14 @@ export class DvaNodeDaemon {
   public readonly milestoneNormalizer: MilestoneNormalizer;
   public readonly policyEngine: LocalPolicyEngine;
 
+  private readonly bootId = crypto.randomUUID();
   private ws: WebSocket | null = null;
   private stopped = false;
   private reconnectTimer: NodeJS.Timeout | null = null;
+  private flushResultsInFlight: Promise<void> | null = null;
   private reconnectAttempt = 0;
   private readonly activeSessions = new Map<string, ActiveSessionRuntime>();
+  private readonly pendingResultOutbox = new Map<string, EventResultParams>();
   private readonly collaborativeWorktrees = new Map<string, string[]>();
   private readonly watchedSessions = new Set<string>();
   private readonly pendingHubRequests = new Map<
@@ -182,6 +186,7 @@ export class DvaNodeDaemon {
     });
 
     this.initializeDrivers();
+    this.loadPersistedResultOutbox();
   }
 
   public isComplianceLocked(): boolean {
@@ -300,6 +305,93 @@ export class DvaNodeDaemon {
         this.drivers.set(driverName, new BuiltinDirectRescueDriver(cfg, driverName));
       }
     }
+  }
+
+  private getPendingResultsSpoolPath(): string | null {
+    if (this.options.customDrivers) return null;
+    const stateDir = path.dirname(
+      expandHomePath(this.options.config.node.token_path || '~/.dva/node.token'),
+    );
+    return path.join(stateDir, 'pending-results.json');
+  }
+
+  private loadPersistedResultOutbox(): void {
+    const spoolPath = this.getPendingResultsSpoolPath();
+    if (!spoolPath || !fs.existsSync(spoolPath)) return;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(spoolPath, 'utf8')) as EventResultParams[];
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (item && typeof item.taskId === 'string') {
+            this.pendingResultOutbox.set(item.taskId, item);
+          }
+        }
+      }
+    } catch {
+      // ignore corrupted spool file
+    }
+  }
+
+  private persistResultOutbox(): void {
+    const spoolPath = this.getPendingResultsSpoolPath();
+    if (!spoolPath) return;
+    try {
+      if (this.pendingResultOutbox.size === 0) {
+        if (fs.existsSync(spoolPath)) fs.unlinkSync(spoolPath);
+        return;
+      }
+      fs.mkdirSync(path.dirname(spoolPath), { recursive: true });
+      fs.writeFileSync(
+        spoolPath,
+        JSON.stringify([...this.pendingResultOutbox.values()]),
+        'utf8',
+      );
+    } catch {
+      // ignore spool write errors
+    }
+  }
+
+  private async deliverResultReliably(params: EventResultParams): Promise<void> {
+    this.pendingResultOutbox.set(params.taskId, params);
+    this.persistResultOutbox();
+    try {
+      await this.sendRequestToHub('event.result', params, 20_000);
+      this.pendingResultOutbox.delete(params.taskId);
+      this.persistResultOutbox();
+    } catch {
+      // Keep in `pendingResultOutbox`; will be re-delivered automatically on reconnect or retry timer
+      if (!this.stopped) {
+        const retryTimer = setTimeout(() => {
+          void this.flushPendingResults();
+        }, 2500);
+        retryTimer.unref();
+      }
+    }
+  }
+
+  private async flushPendingResults(): Promise<void> {
+    if (this.stopped || this.pendingResultOutbox.size === 0) return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (this.flushResultsInFlight) return this.flushResultsInFlight;
+
+    this.flushResultsInFlight = (async () => {
+      try {
+        for (const [taskId, params] of [...this.pendingResultOutbox.entries()]) {
+          if (this.stopped || !this.ws || this.ws.readyState !== WebSocket.OPEN) break;
+          try {
+            await this.sendRequestToHub('event.result', params, 20_000);
+            this.pendingResultOutbox.delete(taskId);
+            this.persistResultOutbox();
+          } catch {
+            break;
+          }
+        }
+      } finally {
+        this.flushResultsInFlight = null;
+      }
+    })();
+
+    return this.flushResultsInFlight;
   }
 
   private getDaemonPidFilePath(): string | null {
@@ -435,7 +527,9 @@ export class DvaNodeDaemon {
             clearClientPing();
             return;
           }
-          if (Date.now() - lastHubActivityAt > 42_000) {
+          const idleMs = Date.now() - lastHubActivityAt;
+          const timeoutBudgetMs = ws.bufferedAmount > 0 ? 120_000 : 75_000;
+          if (idleMs > timeoutBudgetMs) {
             clearClientPing();
             ws.terminate();
             return;
@@ -446,7 +540,7 @@ export class DvaNodeDaemon {
             clearClientPing();
             ws.terminate();
           }
-        }, 18_000);
+        }, 20_000);
         clientPingTimer.unref();
 
         try {
@@ -547,6 +641,8 @@ export class DvaNodeDaemon {
       })),
       drivers: descriptors,
       activeTasks,
+      pendingResultTaskIds: [...this.pendingResultOutbox.keys()],
+      bootId: this.bootId,
       dataCompliance: this.isComplianceEnabled(),
       complianceLocked: this.isComplianceLocked(),
       managerAgent: this.getManagerAgent(),
@@ -554,6 +650,7 @@ export class DvaNodeDaemon {
     };
 
     const helloRes = await this.sendRequestToHub<NodeHelloResult>('node.hello', helloParams);
+    void this.flushPendingResults();
     const syncPatch: NodeSetComplianceParams = {};
     if (
       typeof helloRes?.dataCompliance === 'boolean' &&
@@ -1474,7 +1571,6 @@ export class DvaNodeDaemon {
       }
 
       runtime.nativeSessionId = turnResult.nativeSessionId || runtime.nativeSessionId;
-      runtime.status = 'idle';
       this.milestoneNormalizer.flushSession(runtime.sessionRefId);
 
       const rawDiffStat =
@@ -1500,7 +1596,7 @@ export class DvaNodeDaemon {
         ? sanitizeSummaryCodeBlocks(turnResult.finalSummaryMd)
         : turnResult.finalSummaryMd;
 
-      this.sendNotificationToHub('event.result', {
+      const resultPayload: EventResultParams = {
         taskId: runtime.taskId,
         sessionRefId: runtime.sessionRefId,
         nativeSessionId: runtime.nativeSessionId,
@@ -1512,12 +1608,14 @@ export class DvaNodeDaemon {
         contractChangeProposal: complianceActive ? null : proposedContractChange,
         errorMessage: turnResult.errorMessage ?? null,
         timestamp: Date.now(),
-      });
-    } catch (err) {
+      };
+      this.pendingResultOutbox.set(runtime.taskId, resultPayload);
       runtime.status = 'idle';
+      await this.deliverResultReliably(resultPayload);
+    } catch (err) {
       this.milestoneNormalizer.flushSession(runtime.sessionRefId);
       const message = err instanceof Error ? err.message : String(err);
-      this.sendNotificationToHub('event.result', {
+      const errPayload: EventResultParams = {
         taskId: runtime.taskId,
         sessionRefId: runtime.sessionRefId,
         nativeSessionId: runtime.nativeSessionId,
@@ -1526,7 +1624,10 @@ export class DvaNodeDaemon {
         finalSummaryMd: `### 执行异常\n\n客户端 Agent (\`${runtime.agentKind}\`) 运行失败：${message}`,
         errorMessage: message,
         timestamp: Date.now(),
-      });
+      };
+      this.pendingResultOutbox.set(runtime.taskId, errPayload);
+      runtime.status = 'idle';
+      await this.deliverResultReliably(errPayload);
     } finally {
       this.powerKeeper.release(runtime.taskId);
       await runtime.workspace.release();
@@ -2034,7 +2135,6 @@ export class DvaNodeDaemon {
       ]);
 
       this.milestoneNormalizer.flushSession(rootSessionRefId);
-      rootRuntime.status = 'idle';
       if (outA.result.nativeSessionId) {
         rootRuntime.nativeSessionId = outA.result.nativeSessionId;
         rootRuntime.agentKind = outA.agentKind;
@@ -2068,7 +2168,7 @@ export class DvaNodeDaemon {
         diffStat: combinedRawStat,
       });
 
-      this.sendNotificationToHub('event.result', {
+      const collabResultPayload: EventResultParams = {
         taskId: params.taskId,
         sessionRefId: rootSessionRefId,
         nativeSessionId: rootRuntime.nativeSessionId,
@@ -2083,12 +2183,14 @@ export class DvaNodeDaemon {
           : [outA.result.errorMessage, outB.result.errorMessage].filter(Boolean).join('；') ||
             '部分本机协同子工作区执行失败',
         timestamp: Date.now(),
-      });
-    } catch (err) {
+      };
+      this.pendingResultOutbox.set(params.taskId, collabResultPayload);
       rootRuntime.status = 'idle';
+      await this.deliverResultReliably(collabResultPayload);
+    } catch (err) {
       this.milestoneNormalizer.flushSession(rootSessionRefId);
       const message = err instanceof Error ? err.message : String(err);
-      this.sendNotificationToHub('event.result', {
+      const collabErrPayload: EventResultParams = {
         taskId: params.taskId,
         sessionRefId: rootSessionRefId,
         nativeSessionId: rootNativeSessionId,
@@ -2097,7 +2199,10 @@ export class DvaNodeDaemon {
         finalSummaryMd: `### 本机协同管理异常\n\n${message}`,
         errorMessage: message,
         timestamp: Date.now(),
-      });
+      };
+      this.pendingResultOutbox.set(params.taskId, collabErrPayload);
+      rootRuntime.status = 'idle';
+      await this.deliverResultReliably(collabErrPayload);
     } finally {
       this.activeSessions.delete(sessRefA);
       this.activeSessions.delete(sessRefB);

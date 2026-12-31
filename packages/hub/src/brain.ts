@@ -39,6 +39,98 @@ export interface BrainImageAttachment {
   dataUrl: string;
 }
 
+export interface StagedBrainImagesHandle {
+  stageDir: string | null;
+  stagedImages: BrainImageAttachment[];
+  cleanup: () => void;
+}
+
+const MIME_EXT_FALLBACK: Record<string, string> = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+};
+
+/**
+ * Stages Brain image attachments into a world-traversable (`0755`) ephemeral workspace
+ * directory under `/tmp` with `0644` file permissions so privilege-dropped CLI runtimes
+ * (such as `agy-hub-proxy.py` dropping root -> non-root UID, or read-only Codex sandboxes)
+ * can always read attached screenshots without opening `/data` (`0700`) permissions.
+ */
+export function stageBrainImagesForCli(images?: BrainImageAttachment[]): StagedBrainImagesHandle {
+  if (!images || images.length === 0) {
+    return { stageDir: null, stagedImages: [], cleanup: () => undefined };
+  }
+
+  const baseTmp =
+    process.platform !== 'win32' && fs.existsSync('/tmp') && fs.statSync('/tmp').isDirectory()
+      ? '/tmp'
+      : os.tmpdir();
+  const stageDir = path.join(baseTmp, `dva-brain-img-${crypto.randomUUID()}`);
+  fs.mkdirSync(stageDir, { recursive: true, mode: 0o755 });
+  try {
+    fs.chmodSync(stageDir, 0o755);
+  } catch {
+    // ignore on platforms without POSIX chmod
+  }
+
+  const stagedImages: BrainImageAttachment[] = [];
+  for (let i = 0; i < images.length; i++) {
+    const img = images[i]!;
+    let bytes: Buffer | null = null;
+    if (img.storagePath && fs.existsSync(img.storagePath)) {
+      try {
+        bytes = fs.readFileSync(img.storagePath);
+      } catch {
+        bytes = null;
+      }
+    }
+    if (!bytes && img.dataUrl) {
+      const m = img.dataUrl.match(/^data:([^;]+);base64,([A-Za-z0-9+/=\s]+)$/);
+      if (m?.[2]) {
+        bytes = Buffer.from(m[2].replace(/\s+/g, ''), 'base64');
+      }
+    }
+    if (!bytes || bytes.length === 0) continue;
+
+    const fallbackExt = MIME_EXT_FALLBACK[img.mimeType] || '.png';
+    const rawBase = path
+      .basename(img.fileName || `attachment-${i + 1}${fallbackExt}`)
+      .replace(/[^a-zA-Z0-9._-]/g, '_');
+    const safeName = path.extname(rawBase) ? rawBase : `${rawBase}${fallbackExt}`;
+    const stagedPath = path.join(stageDir, `${i + 1}-${safeName}`);
+    try {
+      fs.writeFileSync(stagedPath, bytes, { mode: 0o644 });
+      fs.chmodSync(stagedPath, 0o644);
+      stagedImages.push({
+        ...img,
+        storagePath: stagedPath,
+      });
+    } catch {
+      // ignore single failed attachment copy
+    }
+  }
+
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    try {
+      fs.rmSync(stageDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup races
+    }
+  };
+
+  if (stagedImages.length === 0) {
+    cleanup();
+    return { stageDir: null, stagedImages: [], cleanup: () => undefined };
+  }
+
+  return { stageDir, stagedImages, cleanup };
+}
+
 type ChatMessageContent =
   | string
   | Array<
@@ -169,19 +261,16 @@ class WarmCodexAppServerClient {
       }
     });
 
+    const staged = stageBrainImagesForCli(images);
     const inputItems: Array<Record<string, unknown>> = [
       { type: 'text', text: combinedPrompt, text_elements: [] },
     ];
-    if (images && images.length > 0) {
-      for (const img of images) {
-        if (img.storagePath && fs.existsSync(img.storagePath)) {
-          inputItems.push({ type: 'localImage', path: img.storagePath });
-        }
-      }
+    for (const img of staged.stagedImages) {
+      inputItems.push({ type: 'localImage', path: img.storagePath });
     }
     const params: Record<string, unknown> = {
       threadId,
-      cwd: os.tmpdir(),
+      cwd: staged.stageDir || os.tmpdir(),
       effort: 'low',
       input: inputItems,
     };
@@ -213,6 +302,7 @@ class WarmCodexAppServerClient {
       }
     } catch (err) {
       cleanupAbort?.();
+      staged.cleanup();
       const entry = this.activeTurns.get(threadId);
       if (entry) {
         clearTimeout(entry.timer);
@@ -221,7 +311,10 @@ class WarmCodexAppServerClient {
       throw err;
     }
 
-    return turnDone.finally(() => cleanupAbort?.());
+    return turnDone.finally(() => {
+      cleanupAbort?.();
+      staged.cleanup();
+    });
   }
 
   dispose(): void {
@@ -2057,9 +2150,8 @@ export class DualTierBrain {
       throw new Error('Hub 服务端未安装 Google Gemini 运行时');
     }
 
-    const existingImages = (images ?? []).filter(
-      (img) => img.storagePath && fs.existsSync(img.storagePath),
-    );
+    const staged = stageBrainImagesForCli(images);
+    const existingImages = staged.stagedImages;
     const imageHint =
       existingImages.length > 0
         ? `\n\n[用户附带图片文件（可调用 read_file 查看图片内容，禁止修改任何文件）：\n${existingImages
@@ -2087,11 +2179,18 @@ export class DualTierBrain {
     ];
 
     return new Promise<string>((resolve, reject) => {
-      const child = spawn(runner.command, args, {
-        cwd: os.tmpdir(),
-        env: { ...process.env, HOME: process.env.HOME || os.homedir() },
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
+      let child: ReturnType<typeof spawn>;
+      try {
+        child = spawn(runner.command, args, {
+          cwd: staged.stageDir || os.tmpdir(),
+          env: { ...process.env, HOME: process.env.HOME || os.homedir() },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+      } catch (err) {
+        staged.cleanup();
+        reject(err);
+        return;
+      }
 
       let accumulated = '';
       let finalResultResponse = '';
@@ -2148,7 +2247,7 @@ export class DualTierBrain {
         }
       };
 
-      child.stdout.on('data', (chunk: Buffer) => {
+      child.stdout?.on('data', (chunk: Buffer) => {
         stdoutBuf += chunk.toString('utf8');
         let nl: number;
         while ((nl = stdoutBuf.indexOf('\n')) !== -1) {
@@ -2158,17 +2257,19 @@ export class DualTierBrain {
         }
       });
 
-      child.stderr.on('data', (chunk: Buffer) => {
+      child.stderr?.on('data', (chunk: Buffer) => {
         stderrText += chunk.toString('utf8');
       });
 
       child.on('error', (err) => {
         clearTimeout(timer);
+        staged.cleanup();
         reject(err);
       });
 
       child.on('close', (code) => {
         clearTimeout(timer);
+        staged.cleanup();
         streamCallbacks?.signal?.removeEventListener('abort', onAbort);
         if (streamCallbacks?.signal?.aborted) {
           reject(new Error('DVA_ABORTED'));
@@ -2208,6 +2309,7 @@ export class DualTierBrain {
   ): Promise<string> {
     const bin = expandHomePath(cfg.codex_binary || 'codex');
     const tmpOut = path.join(os.tmpdir(), `dva-codex-brain-${crypto.randomUUID()}.txt`);
+    const staged = stageBrainImagesForCli(images);
     const args = [
       'exec',
       '--skip-git-repo-check',
@@ -2219,19 +2321,15 @@ export class DualTierBrain {
       '-s',
       'read-only',
       '-C',
-      os.tmpdir(),
+      staged.stageDir || os.tmpdir(),
       '-o',
       tmpOut,
     ];
     if (cfg.model && cfg.model !== 'codex-default' && cfg.model !== 'auto') {
       args.push('-m', cfg.model);
     }
-    if (images && images.length > 0) {
-      for (const img of images) {
-        if (img.storagePath && fs.existsSync(img.storagePath)) {
-          args.push('-i', img.storagePath);
-        }
-      }
+    for (const img of staged.stagedImages) {
+      args.push('-i', img.storagePath);
     }
 
     const combinedPrompt = [
@@ -2273,10 +2371,12 @@ export class DualTierBrain {
       child.stderr.on('data', (d: Buffer) => (stderr += d.toString('utf8')));
       child.on('error', (err) => {
         clearTimeout(timer);
+        staged.cleanup();
         reject(err);
       });
       child.on('close', (code) => {
         clearTimeout(timer);
+        staged.cleanup();
         streamCallbacks?.signal?.removeEventListener('abort', onAbort);
         if (streamCallbacks?.signal?.aborted) {
           reject(new Error('DVA_ABORTED'));

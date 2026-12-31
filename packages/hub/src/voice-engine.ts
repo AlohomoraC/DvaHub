@@ -1,9 +1,7 @@
 import { spawn } from 'node:child_process';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import crypto from 'node:crypto';
+import { localWhisper, renderSpeech } from './local-voice.js';
 import {
+  type InboundEnvelope,
   sanitizeVoiceBrief,
   splitIntoSpokenSentences,
   type HubConfig,
@@ -18,20 +16,35 @@ export interface SynthesizedAudioChunk {
 
 /**
  * Architecture Section 5.3: Pluggable Streaming VoiceEngine
- * Supports ASR (Doubao / OpenAI Whisper / Local SenseVoice / Passthrough),
- * sentence-chunked low-latency TTS (Doubao / OpenAI / Edge-TTS / Silent WAV),
+ * Supports local Whisper, SenseVoice and remote ASR,
+ * sentence-chunked TTS (system / Doubao / OpenAI / Edge-TTS),
  * Barge-in cancellation via AbortSignal, and `.opus` transcoding for Feishu bubbles.
  */
 export class VoiceEngine {
+  private recognizing = false;
+
   constructor(private readonly voiceConfig: HubConfig['voice']) {}
 
   async transcribe(
     audioBuffer: Buffer,
-    format: 'pcm16' | 'wav' | 'opus' | 'webm' | 'mp3' = 'wav',
+    format: InboundEnvelope['audioFormat'] = 'wav',
+    signal?: AbortSignal,
   ): Promise<string> {
     const cfg = this.voiceConfig.asr;
 
-    if (cfg.provider === 'openai-whisper' && cfg.api_key) {
+    if (cfg.provider === 'local-whisper') {
+      if (this.recognizing) throw new Error('本地识别繁忙，请稍后再试');
+      this.recognizing = true;
+      try {
+        return await localWhisper(audioBuffer, format, cfg.model || 'tiny', signal);
+      } finally {
+        this.recognizing = false;
+      }
+    }
+
+    const timeout = AbortSignal.timeout(30000);
+    signal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    if (cfg.provider === 'openai-whisper' && (cfg.api_key || cfg.endpoint)) {
       const endpoint = cfg.endpoint || 'https://api.openai.com/v1/audio/transcriptions';
       const form = new FormData();
       const blob = new Blob([new Uint8Array(audioBuffer)], { type: `audio/${format}` });
@@ -41,7 +54,8 @@ export class VoiceEngine {
 
       const res = await fetch(endpoint, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${cfg.api_key}` },
+        signal,
+        headers: cfg.api_key ? { Authorization: `Bearer ${cfg.api_key}` } : {},
         body: form,
       });
       if (!res.ok) {
@@ -54,6 +68,7 @@ export class VoiceEngine {
     if ((cfg.provider === 'doubao-streaming' || cfg.provider === 'local-sensevoice') && cfg.endpoint) {
       const res = await fetch(cfg.endpoint, {
         method: 'POST',
+        signal,
         headers: {
           'Content-Type': 'application/octet-stream',
           'X-Audio-Format': format,
@@ -68,12 +83,10 @@ export class VoiceEngine {
       return (data.text ?? data.result ?? '').trim();
     }
 
-    // Passthrough / test mode: if test harness encoded `TEXT:<utterance>` inside audio bytes, extract it
-    const utf8 = audioBuffer.toString('utf8');
-    if (utf8.startsWith('TEXT:')) {
-      return utf8.slice('TEXT:'.length).trim();
+    if (cfg.provider === 'passthrough' && audioBuffer.subarray(0, 5).toString() === 'TEXT:') {
+      return audioBuffer.subarray(5).toString().trim();
     }
-    return '播报当前全局任务进度';
+    throw new Error('未配置可用的语音识别服务');
   }
 
   /**
@@ -144,90 +157,69 @@ export class VoiceEngine {
     });
   }
 
+  private async readSpeech(res: Response) {
+    if (!res.ok || res.headers.get('content-type')?.includes('json')) {
+      throw new Error(`语音合成服务异常 HTTP ${res.status}`);
+    }
+    const audioBuffer = Buffer.from(await res.arrayBuffer());
+    if (!audioBuffer.length) throw new Error('语音合成服务返回空音频');
+    return { audioBuffer, mimeType: 'audio/mpeg' };
+  }
+
   private async synthesizeSingleSentence(
     text: string,
     signal?: AbortSignal,
   ): Promise<{ audioBuffer: Buffer; mimeType: string }> {
     const tts = this.voiceConfig.tts;
+    const voice = tts.voiceId || tts.voice_id || '';
+    const speed = tts.speed ?? 1;
+    if (!Number.isFinite(speed) || speed < 0.25 || speed > 4) throw new Error('语速应在 0.25 到 4 之间');
+    if (tts.provider === 'system' || tts.provider === 'edge-tts') {
+      return renderSpeech(tts.provider, text, voice, speed, signal);
+    }
+    const timeout = AbortSignal.timeout(30000);
+    signal = signal ? AbortSignal.any([signal, timeout]) : timeout;
 
     if (tts.provider === 'openai-tts' && tts.api_key) {
       const endpoint = tts.endpoint || 'https://api.openai.com/v1/audio/speech';
       const res = await fetch(endpoint, {
         method: 'POST',
+        signal,
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${tts.api_key}`,
         },
         body: JSON.stringify({
           model: 'tts-1',
-          voice: tts.voice_id || 'nova',
+          voice: voice || 'nova',
           input: text,
-          speed: tts.speed ?? 1.05,
+          speed,
           response_format: 'mp3',
         }),
-        signal,
       });
-      if (res.ok) {
-        return {
-          audioBuffer: Buffer.from(await res.arrayBuffer()),
-          mimeType: 'audio/mpeg',
-        };
-      }
+      return this.readSpeech(res);
     }
 
     if (tts.provider === 'doubao-tts' && tts.endpoint && tts.api_key) {
       const res = await fetch(tts.endpoint, {
         method: 'POST',
+        signal,
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${tts.api_key}`,
         },
         body: JSON.stringify({
           text,
-          voice_type: tts.voice_id || 'zh_female_cancan',
-          speed_ratio: tts.speed ?? 1.08,
+          voice_type: voice || 'zh_female_cancan',
+          speed_ratio: speed,
           encoding: 'mp3',
         }),
-        signal,
       });
-      if (res.ok) {
-        return {
-          audioBuffer: Buffer.from(await res.arrayBuffer()),
-          mimeType: 'audio/mpeg',
-        };
-      }
+      return this.readSpeech(res);
     }
 
-    if (tts.provider === 'edge-tts') {
-      const edgeBuf = await this.tryEdgeTtsCli(text, tts.voice_id || 'zh-CN-XiaoxiaoNeural');
-      if (edgeBuf) {
-        return { audioBuffer: edgeBuf, mimeType: 'audio/mpeg' };
-      }
-    }
-
-    return {
-      audioBuffer: generateToneWav(Math.min(1800, Math.max(300, text.length * 45))),
-      mimeType: 'audio/wav',
-    };
-  }
-
-  private async tryEdgeTtsCli(text: string, voice: string): Promise<Buffer | null> {
-    const tmpFile = path.join(os.tmpdir(), `dva-tts-${crypto.randomUUID()}.mp3`);
-    return new Promise((resolve) => {
-      const child = spawn('edge-tts', ['--voice', voice, '--text', text, '--write-media', tmpFile], {
-        stdio: 'ignore',
-      });
-      child.on('error', () => resolve(null));
-      child.on('close', (code) => {
-        if (code === 0 && fs.existsSync(tmpFile)) {
-          const buf = fs.readFileSync(tmpFile);
-          fs.unlinkSync(tmpFile);
-          resolve(buf);
-        } else {
-          resolve(null);
-        }
-      });
-    });
+    if (tts.provider !== 'silent-wav') throw new Error('语音合成失败，请检查服务配置');
+    return { audioBuffer: generateToneWav(), mimeType: 'audio/wav' };
   }
 }
 
