@@ -249,6 +249,70 @@ let currentAssistantName = localStorage.getItem('dva_assistant_name') || 'D.va';
 let currentWelcomeTitle =
   localStorage.getItem('dva_welcome_title') || `嗨，我是 ${currentAssistantName}`;
 
+const SOUL_PRESET_LABELS: Record<string, string> = {
+  lead: '研发主管',
+  jarvis: '贾维斯',
+  hacker: '极简黑客',
+  advisor: '技术顾问',
+};
+
+let savedSoulMd = '';
+let savedMemoryMd = '';
+
+function normalizeMarkdownForCompare(md: string): string {
+  return md.replace(/\r\n/g, '\n').trim();
+}
+
+function detectSoulPresetKey(md: string): string | null {
+  const norm = normalizeMarkdownForCompare(md);
+  if (!norm) return null;
+  for (const [key, preset] of Object.entries(SOUL_PRESETS)) {
+    if (normalizeMarkdownForCompare(preset) === norm) {
+      return key;
+    }
+  }
+  return null;
+}
+
+function syncSoulStatusUi(): void {
+  const editor = document.getElementById('soul-md-editor') as HTMLTextAreaElement | null;
+  const draft = editor ? editor.value : savedSoulMd;
+  const isDirty = normalizeMarkdownForCompare(draft) !== normalizeMarkdownForCompare(savedSoulMd);
+  const activePresetKey = detectSoulPresetKey(savedSoulMd);
+  const activeLabel = activePresetKey ? SOUL_PRESET_LABELS[activePresetKey] || '自定义' : '自定义';
+
+  for (const chip of document.querySelectorAll<HTMLButtonElement>('[data-soul-preset]')) {
+    const isThisActive = Boolean(activePresetKey && chip.dataset.soulPreset === activePresetKey);
+    chip.classList.toggle('active', isThisActive);
+    chip.setAttribute('aria-pressed', isThisActive ? 'true' : 'false');
+  }
+
+  const badge = document.getElementById('soul-active-badge');
+  const dot = document.getElementById('soul-active-dot');
+  const label = document.getElementById('soul-active-label');
+  if (badge && dot && label) {
+    badge.classList.toggle('is-dirty', isDirty);
+    dot.className = isDirty ? 'status-dot warn' : 'status-dot online';
+    label.textContent = isDirty
+      ? `未保存修改 · 当前生效：${activeLabel}`
+      : `当前生效 · ${activeLabel}`;
+  }
+}
+
+function syncMemoryStatusUi(): void {
+  const editor = document.getElementById('memory-md-editor') as HTMLTextAreaElement | null;
+  const draft = editor ? editor.value : savedMemoryMd;
+  const isDirty = normalizeMarkdownForCompare(draft) !== normalizeMarkdownForCompare(savedMemoryMd);
+  const badge = document.getElementById('memory-active-badge');
+  const dot = document.getElementById('memory-active-dot');
+  const label = document.getElementById('memory-active-label');
+  if (badge && dot && label) {
+    badge.classList.toggle('is-dirty', isDirty);
+    dot.className = isDirty ? 'status-dot warn' : 'status-dot online';
+    label.textContent = isDirty ? '未保存修改' : '当前已生效';
+  }
+}
+
 const SOUL_PRESETS: Record<string, string> = {
   lead: `# Assistant Soul & Persona (SOUL.md)
 
@@ -4418,10 +4482,14 @@ async function loadSettingsData(): Promise<void> {
   if (ctxRes.ok) {
     const ctx = (await ctxRes.json()) as { soulMd?: string; memoryMd: string };
     const soulEditor = document.getElementById('soul-md-editor') as HTMLTextAreaElement | null;
-    if (soulEditor && typeof ctx.soulMd === 'string') {
-      soulEditor.value = ctx.soulMd;
+    if (typeof ctx.soulMd === 'string') {
+      savedSoulMd = ctx.soulMd;
+      if (soulEditor) soulEditor.value = ctx.soulMd;
     }
+    savedMemoryMd = ctx.memoryMd || '';
     (document.getElementById('memory-md-editor') as HTMLTextAreaElement).value = ctx.memoryMd;
+    syncSoulStatusUi();
+    syncMemoryStatusUi();
   }
 
   if (mdlRes.ok) {
@@ -6908,26 +6976,7 @@ async function init(): Promise<void> {
     fb.textContent = '已保存';
   });
 
-  document.getElementById('soul-presets-bar')?.addEventListener('click', (ev) => {
-    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-soul-preset]');
-    if (!btn?.dataset.soulPreset) return;
-    const presetMd = SOUL_PRESETS[btn.dataset.soulPreset];
-    if (!presetMd) return;
-    for (const chip of document.querySelectorAll<HTMLButtonElement>('[data-soul-preset]')) {
-      chip.classList.toggle('active', chip === btn);
-    }
-    const editor = document.getElementById('soul-md-editor') as HTMLTextAreaElement | null;
-    if (editor) {
-      editor.value = presetMd;
-      editor.focus();
-    }
-    const fb = document.getElementById('soul-save-feedback');
-    if (fb) fb.textContent = '已填入预设，点击保存生效';
-  });
-
-  document.getElementById('soul-settings-form')?.addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    const md = (document.getElementById('soul-md-editor') as HTMLTextAreaElement).value;
+  const persistSoulMarkdown = async (md: string): Promise<void> => {
     const fb = document.getElementById('soul-save-feedback')!;
     fb.textContent = '保存中…';
     const res = await apiFetch('/api/v1/context/soul', {
@@ -6937,13 +6986,47 @@ async function init(): Promise<void> {
     });
     if (res.ok) {
       const out = (await res.json().catch(() => ({}))) as { soulMd?: string };
-      if (typeof out.soulMd === 'string') {
-        (document.getElementById('soul-md-editor') as HTMLTextAreaElement).value = out.soulMd;
-      }
-      fb.textContent = '已保存';
+      const finalMd = typeof out.soulMd === 'string' ? out.soulMd : md;
+      savedSoulMd = finalMd;
+      const editor = document.getElementById('soul-md-editor') as HTMLTextAreaElement | null;
+      if (editor) editor.value = finalMd;
+      syncSoulStatusUi();
+      const activeKey = detectSoulPresetKey(finalMd);
+      const activeName = activeKey ? SOUL_PRESET_LABELS[activeKey] || '自定义' : '自定义';
+      fb.textContent = `已切换生效 · ${activeName}`;
     } else {
       fb.textContent = `保存失败 · HTTP ${res.status}`;
     }
+  };
+
+  document.getElementById('soul-md-editor')?.addEventListener('input', () => {
+    const fb = document.getElementById('soul-save-feedback');
+    if (fb) fb.textContent = '';
+    syncSoulStatusUi();
+  });
+
+  document.getElementById('memory-md-editor')?.addEventListener('input', () => {
+    const fb = document.getElementById('memory-save-feedback');
+    if (fb) fb.textContent = '';
+    syncMemoryStatusUi();
+  });
+
+  document.getElementById('soul-presets-bar')?.addEventListener('click', (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-soul-preset]');
+    if (!btn?.dataset.soulPreset) return;
+    const presetMd = SOUL_PRESETS[btn.dataset.soulPreset];
+    if (!presetMd) return;
+    const editor = document.getElementById('soul-md-editor') as HTMLTextAreaElement | null;
+    if (editor) {
+      editor.value = presetMd;
+    }
+    void persistSoulMarkdown(presetMd);
+  });
+
+  document.getElementById('soul-settings-form')?.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const md = (document.getElementById('soul-md-editor') as HTMLTextAreaElement).value;
+    void persistSoulMarkdown(md);
   });
 
   document.getElementById('btn-save-memory')?.addEventListener('click', async () => {
@@ -6954,7 +7037,12 @@ async function init(): Promise<void> {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ markdown: md }),
     });
-    if (res.ok) fb.textContent = '已保存';
+    if (res.ok) {
+      const out = (await res.json().catch(() => ({}))) as { memoryMd?: string };
+      savedMemoryMd = typeof out.memoryMd === 'string' ? out.memoryMd : md;
+      syncMemoryStatusUi();
+      fb.textContent = '已保存';
+    }
   });
 
   document.getElementById('btn-hitl-allow')?.addEventListener('click', () => void submitHitlDecision('allow'));

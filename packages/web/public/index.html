@@ -12,7 +12,7 @@
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="icon" href="./favicon.png?v=black" type="image/png">
   <link rel="apple-touch-icon" href="./favicon.png?v=black">
-  <link rel="stylesheet" href="./styles.css?v=43">
+  <link rel="stylesheet" href="./styles.css?v=44">
 </head>
 <body>
   <div class="workspace-shell" id="workspace-shell">
@@ -400,12 +400,18 @@
         <!-- Memory & Soul -->
         <section id="stab-memory" class="stack-list" hidden>
           <div class="row-between">
-            <h2 class="pane-title">灵魂设定</h2>
+            <div class="nodes-head-group">
+              <h2 class="pane-title">灵魂设定</h2>
+              <span class="active-version-pill" id="soul-active-badge">
+                <span class="status-dot online" id="soul-active-dot"></span>
+                <span id="soul-active-label">当前生效 · 研发主管</span>
+              </span>
+            </div>
             <div class="preset-bar" id="soul-presets-bar" aria-label="灵魂预设">
-              <button type="button" class="chip-btn" data-soul-preset="lead">研发主管</button>
-              <button type="button" class="chip-btn" data-soul-preset="jarvis">贾维斯</button>
-              <button type="button" class="chip-btn" data-soul-preset="hacker">极简黑客</button>
-              <button type="button" class="chip-btn" data-soul-preset="advisor">技术顾问</button>
+              <button type="button" class="chip-btn" data-soul-preset="lead" aria-pressed="false">研发主管</button>
+              <button type="button" class="chip-btn" data-soul-preset="jarvis" aria-pressed="false">贾维斯</button>
+              <button type="button" class="chip-btn" data-soul-preset="hacker" aria-pressed="false">极简黑客</button>
+              <button type="button" class="chip-btn" data-soul-preset="advisor" aria-pressed="false">技术顾问</button>
             </div>
           </div>
           <form id="soul-settings-form" class="stack-list">
@@ -423,7 +429,13 @@
             </div>
           </form>
 
-          <h2 class="pane-title" style="margin-block-start:0.45rem">全局记忆</h2>
+          <div class="nodes-head-group" style="margin-block-start:0.45rem">
+            <h2 class="pane-title">全局记忆</h2>
+            <span class="active-version-pill" id="memory-active-badge">
+              <span class="status-dot online" id="memory-active-dot"></span>
+              <span id="memory-active-label">当前已生效</span>
+            </span>
+          </div>
           <label for="memory-md-editor" class="sr-only">全局记忆</label>
           <textarea
             id="memory-md-editor"
@@ -669,6 +681,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="./assets/app.js?v=43"></script>
+  <script type="module" src="./assets/app.js?v=44"></script>
 </body>
 </html>
