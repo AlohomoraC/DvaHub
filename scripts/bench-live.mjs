@@ -108,6 +108,16 @@ async function runLiveBench() {
     await new Promise((resolve) => setTimeout(resolve, 1500));
   }
   assert.ok(health && health.ok, 'Health endpoint failed');
+  assert.equal(
+    health.capabilities?.attachments?.unlimited,
+    true,
+    'Deployed Hub must expose unlimited batched attachment uploads',
+  );
+  assert.equal(
+    health.capabilities?.attachments?.maxFiles,
+    null,
+    'Deployed Hub must not enforce legacy 6-file maxFiles ceiling',
+  );
 
   const [htmlRes, cssRes, jsRes] = await Promise.all([
     fetch(`${baseUrl}/`),
@@ -131,6 +141,7 @@ async function runLiveBench() {
   assert.equal(htmlText.includes('task-context-strip'), false, 'Stacked task-context-strip must not exist in index.html');
   assert.equal(htmlText.includes('sec-tasks'), false, 'Separate sidebar sec-tasks list must be removed in Scheme A');
   assert.ok(htmlText.includes('composer-reply-bar'), 'Deployed index.html missing inline task composer-reply-bar');
+  assert.ok(htmlText.includes('composer-attachments-panel'), 'Deployed index.html missing batched composer-attachments-panel');
   assert.ok(cssText.includes('.sidebar-collapsed'), 'Deployed styles.css missing .sidebar-collapsed');
   assert.ok(cssText.includes('.inline-task-fold'), 'Deployed styles.css missing Scheme A .inline-task-fold');
   assert.ok(cssText.includes('.dva-switch'), 'Deployed styles.css missing per-client compliance .dva-switch');
@@ -153,6 +164,7 @@ async function runLiveBench() {
   assert.ok(jsText.includes('renderComposerModelBadge'), 'Deployed app.js missing composer model badge renderer');
   assert.ok(jsText.includes('reconcileKeyedChildren'), 'Deployed app.js missing non-destructive keyed DOM reconciler');
   assert.ok(jsText.includes('flushLiveStreamRowPatch'), 'Deployed app.js missing rAF-coalesced in-place SSE stream patcher');
+  assert.ok(jsText.includes('AttachmentUploadQueue'), 'Deployed app.js missing batched AttachmentUploadQueue');
 
   const mdlSettingsRes = await fetch(`${baseUrl}/api/v1/settings/models`, { headers: authHeaders });
   assert.equal(mdlSettingsRes.status, 200, 'GET /api/v1/settings/models failed');
@@ -190,6 +202,42 @@ async function runLiveBench() {
     'LIVE-02',
     `客户端 '${primaryMachine.displayName}' 在线 · 驱动 ${healthyDrivers.map((d) => `${d.agentKind}@${d.version || 'ok'}`).join(', ')} · 项目 ${state.projects.length} 个`,
   );
+
+  const deleteConversationWithRetry = async (convId) => {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const res = await fetch(`${baseUrl}/api/v1/conversations/${encodeURIComponent(convId)}`, {
+          method: 'DELETE',
+          headers: authHeaders,
+        });
+        if (res.ok || res.status === 404) return true;
+      } catch {
+        // retry transient failure
+      }
+      if (attempt < 3) await new Promise((r) => setTimeout(r, 300 * attempt));
+    }
+    return false;
+  };
+
+  const sweepBenchConversations = async (extraIds = []) => {
+    const ids = new Set(extraIds.filter(Boolean));
+    try {
+      const listRes = await fetch(`${baseUrl}/api/v1/conversations`, { headers: authHeaders });
+      if (listRes.ok) {
+        const data = await listRes.json();
+        for (const c of data.conversations || []) {
+          if (typeof c.conversationId === 'string' && c.conversationId.startsWith('conv_bench_')) {
+            ids.add(c.conversationId);
+          }
+        }
+      }
+    } catch {
+      // ignore list failure during best-effort sweep
+    }
+    for (const id of ids) {
+      await deleteConversationWithRetry(id);
+    }
+  };
 
   // LIVE-03: Ephemeral SSE Streaming & <=8-Char Auto-Naming (Guaranteed Cleanup)
   const benchConvId = `conv_bench_${crypto.randomUUID().slice(0, 10)}`;
@@ -240,10 +288,7 @@ async function runLiveBench() {
     );
   } finally {
     sseAbort.abort();
-    await fetch(`${baseUrl}/api/v1/conversations/${encodeURIComponent(benchConvId)}`, {
-      method: 'DELETE',
-      headers: authHeaders,
-    }).catch(() => undefined);
+    await sweepBenchConversations([benchConvId]);
     if (accidentalTaskId) {
       await fetch(`${baseUrl}/api/v1/tasks/${encodeURIComponent(accidentalTaskId)}`, {
         method: 'DELETE',
@@ -252,11 +297,11 @@ async function runLiveBench() {
     }
   }
 
-  // Verify zero leftover bench conversation
+  // Verify zero leftover bench conversations
   const afterConvsRes = await fetch(`${baseUrl}/api/v1/conversations`, { headers: authHeaders });
   const afterConvs = await afterConvsRes.json();
   assert.equal(
-    afterConvs.conversations.some((c) => c.conversationId === benchConvId),
+    afterConvs.conversations.some((c) => c.conversationId.startsWith('conv_bench_')),
     false,
     'Bench conversation cleanup failed!',
   );

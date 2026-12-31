@@ -16,12 +16,14 @@ import {
   type DriverTurnResult,
 } from '@dva/protocol';
 import { DvaHubServer, stageBrainImagesForCli } from '@dva/hub';
+import { AntigravityConversationDriver } from '@dva/driver-antigravity';
 import { selectHighestSemverBinary } from '@dva/driver-codex';
 import { DvaNodeDaemon } from './daemon.js';
 import { discoverLocalGitProjects } from './local-inspector.js';
 
 class BenchProgrammableDriver implements AgentDriver {
   public readonly turns: DriverStartTurnInput[] = [];
+  public readonly deletedSessions: string[] = [];
 
   constructor(
     public readonly agentKind: string,
@@ -58,6 +60,11 @@ class BenchProgrammableDriver implements AgentDriver {
   }
 
   async interrupt(): Promise<boolean> {
+    return true;
+  }
+
+  async deleteSession(nativeSessionId: string): Promise<boolean> {
+    this.deletedSessions.push(nativeSessionId);
     return true;
   }
 }
@@ -134,16 +141,30 @@ describe('D.va Mandatory Isolated Acceptance Benchcase Suite (BC-01 .. BC-08)', 
   });
 
   afterEach(async () => {
-    if (daemon) {
-      await daemon.stop();
-      daemon = null;
+    try {
+      for (const conv of hub.db.listConversations(200)) {
+        await fetch(`${baseUrl}/api/v1/conversations/${encodeURIComponent(conv.conversationId)}`, {
+          method: 'DELETE',
+          headers: authHeaders,
+        }).catch(() => undefined);
+      }
+      assert.equal(
+        hub.db.listConversations(200).length,
+        0,
+        'All test conversations created during bench must be deleted cleanly',
+      );
+    } finally {
+      if (daemon) {
+        await daemon.stop();
+        daemon = null;
+      }
+      if (mockLlmServer) {
+        await new Promise<void>((r) => mockLlmServer!.close(() => r()));
+        mockLlmServer = null;
+      }
+      await hub.stop();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
-    if (mockLlmServer) {
-      await new Promise<void>((r) => mockLlmServer!.close(() => r()));
-      mockLlmServer = null;
-    }
-    await hub.stop();
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
   });
 
   async function startBenchDaemon(
@@ -1837,5 +1858,128 @@ describe('D.va Mandatory Isolated Acceptance Benchcase Suite (BC-01 .. BC-08)', 
     await waitFor(() => hub.db.getTask(turn2Body.task!.taskId)?.status === 'done');
     assert.equal(codex.turns.length, 1);
     assert.match(codex.turns[0]!.prompt, /web-mic-denied\.png/, 'Follow-up dispatch must inherit Turn 1 topic image');
+  });
+
+  it('BC-18: automatically deletes ephemeral probe/bench sessions (on both success and failure/failover) and leaves zero residual test conversations', async () => {
+    // 1. Verify `node.bench` calls `driver.deleteSession` in `finally` on both success and quota-failover failure
+    const failingPrimary = new BenchProgrammableDriver('codex', async () => ({
+      nativeSessionId: 'codex_bench_quota_fail_01',
+      status: 'failed',
+      finalSummaryMd: 'You have hit your usage limit',
+      errorMessage: 'insufficient_quota: quota exceeded',
+    }));
+    const succeedingPeer = new BenchProgrammableDriver('antigravity', async (input) => {
+      const marker = input.prompt.match(/BENCH_OK_[a-zA-Z0-9_-]+/)?.[0] || 'BENCH_OK';
+      fs.writeFileSync(path.join(input.cwd, 'bench-probe.txt'), `${marker}\n`, 'utf8');
+      return {
+        nativeSessionId: 'agy_bench_peer_ok_02',
+        status: 'done',
+        finalSummaryMd: 'OK',
+      };
+    });
+
+    daemon = await startBenchDaemon([failingPrimary, succeedingPeer]);
+    const verifyRes = await fetch(`${baseUrl}/api/v1/bench/verify-node`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ runScratchTurn: true }),
+    });
+    assert.equal(verifyRes.status, 200);
+    assert.deepEqual(
+      failingPrimary.deletedSessions,
+      ['codex_bench_quota_fail_01'],
+      'Failed primary bench session must be deleted in finally',
+    );
+    assert.deepEqual(
+      succeedingPeer.deletedSessions,
+      ['agy_bench_peer_ok_02'],
+      'Succeeded failover bench session must be deleted in finally',
+    );
+
+    // 2. Verify AntigravityConversationDriver invokes `agy conversations clean --yes <id>` for `bench_*` on both success and failure
+    const cleanLogPath = path.join(tmpRoot, 'agy-clean.log');
+    const mockAgyBin = path.join(tmpRoot, 'mock-agy');
+    fs.writeFileSync(
+      mockAgyBin,
+      [
+        '#!/usr/bin/env sh',
+        'if [ "$1" = "conversations" ] && [ "$2" = "clean" ]; then',
+        `  echo "$@" >> "${cleanLogPath}"`,
+        '  exit 0',
+        'fi',
+        'if printf "%s" "$*" | grep -q "FORCE_FAIL"; then',
+        '  echo \'{"event":"result","result":{"conversation_id":"agy_probe_fail_99","status":"ERROR","error":"boom"}}\'',
+        '  exit 1',
+        'fi',
+        'echo \'{"event":"result","result":{"conversation_id":"agy_probe_ok_88","status":"SUCCESS","response":"OK"}}\'',
+        'exit 0',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const agyDriver = new AntigravityConversationDriver({
+      enabled: true,
+      binary: mockAgyBin,
+      voice_aliases: ['antigravity'],
+      capabilities_tags: ['bench'],
+    });
+    const dummyCallbacks = {
+      onNativePlanUpdated: () => undefined,
+      onToolActivity: () => undefined,
+      onStreamChunk: () => undefined,
+      onRequestInteraction: async () => ({ action: 'allow' as const }),
+    };
+
+    const okTurn = await agyDriver.runTurn({
+      taskId: 'bench_clean_ok',
+      sessionRefId: 'sess_clean_ok',
+      cwd: tmpRoot,
+      prompt: 'probe ok',
+      source: 'cli',
+      mode: 'new',
+      callbacks: dummyCallbacks,
+    });
+    assert.equal(okTurn.status, 'done');
+
+    const failTurn = await agyDriver.runTurn({
+      taskId: 'bench_clean_fail',
+      sessionRefId: 'sess_clean_fail',
+      cwd: tmpRoot,
+      prompt: 'FORCE_FAIL probe',
+      source: 'cli',
+      mode: 'new',
+      callbacks: dummyCallbacks,
+    });
+    assert.equal(failTurn.status, 'failed');
+
+    const cleanLog = fs.existsSync(cleanLogPath) ? fs.readFileSync(cleanLogPath, 'utf8') : '';
+    assert.match(cleanLog, /conversations clean --yes agy_probe_ok_88/);
+    assert.match(cleanLog, /conversations clean --yes agy_probe_fail_99/);
+
+    // 3. Verify ephemeral bench conversation created via gateway/inbound is completely purged on DELETE
+    const convId = 'conv_bench_cleanup_check';
+    try {
+      const chatRes = await fetch(`${baseUrl}/api/v1/gateway/inbound`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          requestId: 'req_bc18_chat',
+          channel: 'cli',
+          conversationId: convId,
+          inputModality: 'text',
+          text: '你好',
+        }),
+      });
+      assert.equal(chatRes.status, 200);
+      assert.ok(hub.db.getConversation(convId));
+    } finally {
+      const delRes = await fetch(`${baseUrl}/api/v1/conversations/${encodeURIComponent(convId)}`, {
+        method: 'DELETE',
+        headers: authHeaders,
+      });
+      assert.equal(delRes.status, 200);
+    }
+    assert.equal(hub.db.getConversation(convId), null);
+    assert.equal(hub.db.listThreadMessages(convId, 50).length, 0);
   });
 });

@@ -1050,12 +1050,16 @@ export class DvaNodeDaemon {
     const dir = path.join(os.tmpdir(), 'dva-task-attachments', taskId.replace(/[^a-zA-Z0-9_-]/g, '_'));
     fs.mkdirSync(dir, { recursive: true });
     const lines: string[] = [];
+    const omitted: string[] = [];
     for (let i = 0; i < attachments.length; i++) {
       const att = attachments[i]!;
-      if (!att.dataBase64) continue;
       const safeName = path
         .basename(att.fileName || `image-${i + 1}.png`)
         .replace(/[^a-zA-Z0-9._\u4e00-\u9fa5-]/g, '_');
+      if (!att.dataBase64) {
+        omitted.push(`- ${safeName} (${att.mimeType}, ${(att.sizeBytes / (1024 * 1024)).toFixed(2)} MB, 未内联传输)`);
+        continue;
+      }
       const targetPath = path.join(dir, `${i + 1}-${safeName}`);
       try {
         fs.writeFileSync(targetPath, Buffer.from(att.dataBase64, 'base64'));
@@ -1064,8 +1068,15 @@ export class DvaNodeDaemon {
         // ignore unwritable temp image
       }
     }
-    if (lines.length === 0) return '';
-    return `## 用户附带参考图片\n请直接读取查看以下本地图片路径以理解 UI/报错截图细节：\n${lines.join('\n')}`;
+    if (lines.length === 0 && omitted.length === 0) return '';
+    const sections: string[] = [];
+    if (lines.length > 0) {
+      sections.push(`请直接读取查看以下本地图片路径以理解 UI/报错截图细节：\n${lines.join('\n')}`);
+    }
+    if (omitted.length > 0) {
+      sections.push(`以下图片因体积超出单次内联上限而保留在 Hub（共 ${omitted.length} 张）：\n${omitted.join('\n')}`);
+    }
+    return `## 用户附带参考图片（共 ${attachments.length} 张）\n${sections.join('\n\n')}`;
   }
 
   private findBaselineForTask(taskId: string): Map<string, string> | undefined {
@@ -1217,10 +1228,11 @@ export class DvaNodeDaemon {
     }
 
     const scratchDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dva-bench-scratch-'));
+    const createdEphemeralSessions: Array<{ driver: AgentDriver; nativeSessionId: string }> = [];
     try {
       const marker = `BENCH_OK_${crypto.randomUUID().slice(0, 8)}`;
-      const runScratchWith = async (drv: AgentDriver) =>
-        drv.runTurn({
+      const runScratchWith = async (drv: AgentDriver) => {
+        const turnRes = await drv.runTurn({
           taskId: `bench_${Date.now()}`,
           sessionRefId: `bench_sess_${crypto.randomUUID().slice(0, 8)}`,
           cwd: scratchDir,
@@ -1235,6 +1247,14 @@ export class DvaNodeDaemon {
             onRequestInteraction: async () => ({ action: 'allow' }),
           },
         });
+        if (turnRes.nativeSessionId) {
+          createdEphemeralSessions.push({
+            driver: drv,
+            nativeSessionId: turnRes.nativeSessionId,
+          });
+        }
+        return turnRes;
+      };
 
       let activeDriver = driver;
       let activeHealth = health;
@@ -1283,13 +1303,17 @@ export class DvaNodeDaemon {
         error: err instanceof Error ? err.message : String(err),
       };
     } finally {
+      for (const entry of createdEphemeralSessions) {
+        await entry.driver.deleteSession?.(entry.nativeSessionId).catch(() => false);
+      }
       fs.rmSync(scratchDir, { recursive: true, force: true });
     }
   }
 
   private async handleBrainInfer(params: BrainInferParams): Promise<BrainInferResult> {
-    const runInferOn = async (drv: AgentDriver, modelOverride?: string) =>
-      drv.runTurn({
+    const createdEphemeralSessions: Array<{ driver: AgentDriver; nativeSessionId: string }> = [];
+    const runInferOn = async (drv: AgentDriver, modelOverride?: string) => {
+      const turnRes = await drv.runTurn({
         taskId: `brain_infer_${Date.now()}`,
         sessionRefId: `brain_sess_${crypto.randomUUID().slice(0, 8)}`,
         cwd: os.tmpdir(),
@@ -1305,24 +1329,38 @@ export class DvaNodeDaemon {
           onRequestInteraction: async () => ({ action: 'deny', comment: 'Read-only brain infer' }),
         },
       });
+      if (turnRes.nativeSessionId) {
+        createdEphemeralSessions.push({
+          driver: drv,
+          nativeSessionId: turnRes.nativeSessionId,
+        });
+      }
+      return turnRes;
+    };
 
-    const driver = this.resolveDriver(params.agentKind, params.agentKind);
-    let usedDriver = driver;
-    let res = await runInferOn(driver, params.model);
-    if (
-      res.status !== 'done' &&
-      isQuotaExhaustedError(`${res.errorMessage ?? ''} ${res.finalSummaryMd}`)
-    ) {
-      const peer = await this.findHealthyPeerFailoverDriver(driver.agentKind);
-      if (peer) {
-        usedDriver = peer;
-        res = await runInferOn(peer, undefined);
+    try {
+      const driver = this.resolveDriver(params.agentKind, params.agentKind);
+      let usedDriver = driver;
+      let res = await runInferOn(driver, params.model);
+      if (
+        res.status !== 'done' &&
+        isQuotaExhaustedError(`${res.errorMessage ?? ''} ${res.finalSummaryMd}`)
+      ) {
+        const peer = await this.findHealthyPeerFailoverDriver(driver.agentKind);
+        if (peer) {
+          usedDriver = peer;
+          res = await runInferOn(peer, undefined);
+        }
+      }
+      if (res.status !== 'done') {
+        throw new Error(res.errorMessage || res.finalSummaryMd || 'Brain infer failed');
+      }
+      return { text: res.finalSummaryMd, usedAgentKind: usedDriver.agentKind };
+    } finally {
+      for (const entry of createdEphemeralSessions) {
+        await entry.driver.deleteSession?.(entry.nativeSessionId).catch(() => false);
       }
     }
-    if (res.status !== 'done') {
-      throw new Error(res.errorMessage || res.finalSummaryMd || 'Brain infer failed');
-    }
-    return { text: res.finalSummaryMd, usedAgentKind: usedDriver.agentKind };
   }
 
   private async findHealthyPeerFailoverDriver(excludedKind: string): Promise<AgentDriver | null> {

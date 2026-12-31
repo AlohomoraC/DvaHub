@@ -85,7 +85,16 @@ const ACCEPTED_IMAGE_MIME_TO_EXT: Record<string, string> = {
 };
 
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024; // 10 MB per image
-const MAX_ATTACHMENTS_PER_MESSAGE = 6;
+const ATTACHMENT_UPLOAD_BATCH_SIZE = 6; // Recommended batch size for client batched uploads
+const ATTACHMENT_UPLOAD_CONCURRENCY = 3; // Recommended concurrent uploads inside a batch
+const MAX_BATCH_UPLOAD_JSON_BYTES = Math.ceil(
+  MAX_ATTACHMENT_BYTES * ATTACHMENT_UPLOAD_BATCH_SIZE * 1.45,
+);
+const MAX_BATCH_UPLOAD_MULTIPART_BYTES =
+  MAX_ATTACHMENT_BYTES * ATTACHMENT_UPLOAD_BATCH_SIZE + 512 * 1024;
+const MAX_INBOUND_BODY_BYTES = 64 * 1024 * 1024; // 64 MB ceiling for inbound JSON payloads
+const MAX_INLINE_BRAIN_IMAGES_BYTES = 24 * 1024 * 1024; // Keep HTTP vision payloads within safe memory/API bounds
+const MAX_INLINE_TASK_ATTACHMENTS_BYTES = 32 * 1024 * 1024; // Stay safely under WebSocket 100 MiB maxPayload
 const VALID_CHANNELS = new Set<ChannelKind>(['web', 'h5', 'ios', 'feishu', 'car', 'cli']);
 
 function normalizeImageMime(raw: string | undefined | null): string | null {
@@ -677,10 +686,8 @@ export class DvaHubServer {
               : '';
           if (aid && !inheritedIds.includes(aid)) {
             inheritedIds.push(aid);
-            if (inheritedIds.length >= MAX_ATTACHMENTS_PER_MESSAGE) break;
           }
         }
-        if (inheritedIds.length >= MAX_ATTACHMENTS_PER_MESSAGE) break;
       }
       if (inheritedIds.length > 0) {
         const inherited = this.resolveInboundAttachments({
@@ -3195,52 +3202,107 @@ export class DvaHubServer {
 
         try {
           if (contentType.startsWith('application/json')) {
-            const body = await this.readJsonBody<{
+            type JsonAttachmentItem = {
               dataUrl?: string;
               dataBase64?: string;
               mimeType?: string;
               fileName?: string;
               width?: number;
               height?: number;
-              channel?: ChannelKind;
-              sourceDeviceId?: string;
-            }>(req, Math.ceil(MAX_ATTACHMENT_BYTES * 1.45));
+            };
+            const body = await this.readJsonBody<
+              JsonAttachmentItem & {
+                items?: JsonAttachmentItem[];
+                channel?: ChannelKind;
+                sourceDeviceId?: string;
+              }
+            >(req, MAX_BATCH_UPLOAD_JSON_BYTES);
 
-            let mime = normalizeImageMime(body.mimeType);
-            let base64Str = (body.dataBase64 || '').trim();
-            if (body.dataUrl) {
-              const m = body.dataUrl.match(/^data:([^;]+);base64,([A-Za-z0-9+/=\s]+)$/);
-              if (!m) {
-                this.sendJson(res, 400, { error: '无效的图片 dataUrl 格式' });
+            const channel = this.resolveClientChannel(req, body.channel);
+            const deviceId = body.sourceDeviceId ?? headerDeviceId;
+
+            const decodeAndStoreJsonItem = (
+              item: JsonAttachmentItem,
+            ): { ok: true; attachment: MessageAttachment } | { ok: false; status: number; error: string } => {
+              let mime = normalizeImageMime(item.mimeType);
+              let base64Str = (item.dataBase64 || '').trim();
+              if (item.dataUrl) {
+                const m = item.dataUrl.match(/^data:([^;]+);base64,([A-Za-z0-9+/=\s]+)$/);
+                if (!m) {
+                  return { ok: false, status: 400, error: '无效的图片 dataUrl 格式' };
+                }
+                mime = normalizeImageMime(m[1]);
+                base64Str = m[2]!.replace(/\s+/g, '');
+              }
+              if (!mime) {
+                return {
+                  ok: false,
+                  status: 400,
+                  error: '不支持的图片格式，请上传 PNG / JPEG / WebP / GIF / HEIC',
+                };
+              }
+              if (!base64Str) {
+                return { ok: false, status: 400, error: '缺少图片内容' };
+              }
+              const buf = Buffer.from(base64Str, 'base64');
+              if (buf.length === 0 || buf.length > MAX_ATTACHMENT_BYTES) {
+                return { ok: false, status: 413, error: '单张图片不能超过 10MB' };
+              }
+              const saved = this.storeImageAttachment({
+                buffer: buf,
+                mimeType: mime,
+                fileName: item.fileName,
+                width:
+                  typeof item.width === 'number' && Number.isFinite(item.width)
+                    ? Math.round(item.width)
+                    : null,
+                height:
+                  typeof item.height === 'number' && Number.isFinite(item.height)
+                    ? Math.round(item.height)
+                    : null,
+                sourceChannel: channel,
+                sourceDeviceId: deviceId,
+              });
+              const { storagePath: _sp, ...publicAtt } = saved;
+              return { ok: true, attachment: publicAtt };
+            };
+
+            if (Array.isArray(body.items)) {
+              if (body.items.length === 0) {
+                this.sendJson(res, 400, { error: '批量上传列表不能为空' });
                 return;
               }
-              mime = normalizeImageMime(m[1]);
-              base64Str = m[2]!.replace(/\s+/g, '');
-            }
-            if (!mime) {
-              this.sendJson(res, 400, { error: '不支持的图片格式，请上传 PNG / JPEG / WebP / GIF / HEIC' });
+              const attachments: MessageAttachment[] = [];
+              const failed: Array<{ index: number; fileName?: string; error: string }> = [];
+              let firstErrStatus = 400;
+              for (let i = 0; i < body.items.length; i++) {
+                const item = body.items[i] ?? {};
+                const outcome = decodeAndStoreJsonItem(item);
+                if (outcome.ok) {
+                  attachments.push(outcome.attachment);
+                } else {
+                  if (failed.length === 0) firstErrStatus = outcome.status;
+                  failed.push({ index: i, fileName: item.fileName, error: outcome.error });
+                }
+              }
+              if (attachments.length === 0) {
+                this.sendJson(res, firstErrStatus, {
+                  error: failed[0]?.error || '图片上传失败',
+                  attachments: [],
+                  failed,
+                });
+                return;
+              }
+              this.sendJson(res, 201, { attachments, failed });
               return;
             }
-            if (!base64Str) {
-              this.sendJson(res, 400, { error: '缺少图片内容' });
+
+            const single = decodeAndStoreJsonItem(body);
+            if (!single.ok) {
+              this.sendJson(res, single.status, { error: single.error });
               return;
             }
-            const buf = Buffer.from(base64Str, 'base64');
-            if (buf.length === 0 || buf.length > MAX_ATTACHMENT_BYTES) {
-              this.sendJson(res, 413, { error: '单张图片不能超过 10MB' });
-              return;
-            }
-            const saved = this.storeImageAttachment({
-              buffer: buf,
-              mimeType: mime,
-              fileName: body.fileName,
-              width: typeof body.width === 'number' && Number.isFinite(body.width) ? Math.round(body.width) : null,
-              height: typeof body.height === 'number' && Number.isFinite(body.height) ? Math.round(body.height) : null,
-              sourceChannel: this.resolveClientChannel(req, body.channel),
-              sourceDeviceId: body.sourceDeviceId ?? headerDeviceId,
-            });
-            const { storagePath: _sp, ...publicAtt } = saved;
-            this.sendJson(res, 201, { attachment: publicAtt });
+            this.sendJson(res, 201, { attachment: single.attachment });
             return;
           }
 
@@ -3251,38 +3313,89 @@ export class DvaHubServer {
               this.sendJson(res, 400, { error: 'multipart/form-data 缺少 boundary' });
               return;
             }
-            const rawBody = await this.readRawBody(req, MAX_ATTACHMENT_BYTES + 256 * 1024);
+            const rawBody = await this.readRawBody(req, MAX_BATCH_UPLOAD_MULTIPART_BYTES);
             const parts = parseMultipartFormData(rawBody, boundary);
-            const filePart = parts.find((p) => p.name === 'file' || p.fileName);
-            if (!filePart || filePart.data.length === 0) {
+            const fileParts = parts.filter(
+              (p) => p.name === 'file' || p.name === 'files' || Boolean(p.fileName),
+            );
+            if (fileParts.length === 0) {
               this.sendJson(res, 400, { error: '未检测到上传的图片文件' });
               return;
             }
-            if (filePart.data.length > MAX_ATTACHMENT_BYTES) {
-              this.sendJson(res, 413, { error: '单张图片不能超过 10MB' });
-              return;
-            }
-            const mime =
-              normalizeImageMime(filePart.contentType) ||
-              normalizeImageMime(this.inferMimeFromFileName(filePart.fileName));
-            if (!mime) {
-              this.sendJson(res, 400, { error: '不支持的图片格式，请上传 PNG / JPEG / WebP / GIF / HEIC' });
-              return;
-            }
             const getTextPart = (n: string) => parts.find((p) => p.name === n)?.data.toString('utf8').trim();
+            const sourceChannel = this.resolveClientChannel(
+              req,
+              getTextPart('channel') as ChannelKind | undefined,
+            );
+            const sourceDeviceId = getTextPart('sourceDeviceId') || headerDeviceId;
             const wNum = Number(getTextPart('width'));
             const hNum = Number(getTextPart('height'));
-            const saved = this.storeImageAttachment({
-              buffer: filePart.data,
-              mimeType: mime,
-              fileName: filePart.fileName,
-              width: Number.isFinite(wNum) && wNum > 0 ? Math.round(wNum) : null,
-              height: Number.isFinite(hNum) && hNum > 0 ? Math.round(hNum) : null,
-              sourceChannel: this.resolveClientChannel(req, getTextPart('channel') as ChannelKind | undefined),
-              sourceDeviceId: getTextPart('sourceDeviceId') || headerDeviceId,
-            });
-            const { storagePath: _sp, ...publicAtt } = saved;
-            this.sendJson(res, 201, { attachment: publicAtt });
+
+            const storePart = (
+              filePart: ParsedMultipartPart,
+              useDims: boolean,
+            ): { ok: true; attachment: MessageAttachment } | { ok: false; status: number; error: string } => {
+              if (filePart.data.length === 0) {
+                return { ok: false, status: 400, error: '图片内容为空' };
+              }
+              if (filePart.data.length > MAX_ATTACHMENT_BYTES) {
+                return { ok: false, status: 413, error: '单张图片不能超过 10MB' };
+              }
+              const mime =
+                normalizeImageMime(filePart.contentType) ||
+                normalizeImageMime(this.inferMimeFromFileName(filePart.fileName));
+              if (!mime) {
+                return {
+                  ok: false,
+                  status: 400,
+                  error: '不支持的图片格式，请上传 PNG / JPEG / WebP / GIF / HEIC',
+                };
+              }
+              const saved = this.storeImageAttachment({
+                buffer: filePart.data,
+                mimeType: mime,
+                fileName: filePart.fileName,
+                width: useDims && Number.isFinite(wNum) && wNum > 0 ? Math.round(wNum) : null,
+                height: useDims && Number.isFinite(hNum) && hNum > 0 ? Math.round(hNum) : null,
+                sourceChannel,
+                sourceDeviceId,
+              });
+              const { storagePath: _sp, ...publicAtt } = saved;
+              return { ok: true, attachment: publicAtt };
+            };
+
+            if (fileParts.length === 1) {
+              const single = storePart(fileParts[0]!, true);
+              if (!single.ok) {
+                this.sendJson(res, single.status, { error: single.error });
+                return;
+              }
+              this.sendJson(res, 201, { attachment: single.attachment });
+              return;
+            }
+
+            const attachments: MessageAttachment[] = [];
+            const failed: Array<{ index: number; fileName?: string; error: string }> = [];
+            let firstErrStatus = 400;
+            for (let i = 0; i < fileParts.length; i++) {
+              const part = fileParts[i]!;
+              const outcome = storePart(part, false);
+              if (outcome.ok) {
+                attachments.push(outcome.attachment);
+              } else {
+                if (failed.length === 0) firstErrStatus = outcome.status;
+                failed.push({ index: i, fileName: part.fileName, error: outcome.error });
+              }
+            }
+            if (attachments.length === 0) {
+              this.sendJson(res, firstErrStatus, {
+                error: failed[0]?.error || '图片上传失败',
+                attachments: [],
+                failed,
+              });
+              return;
+            }
+            this.sendJson(res, 201, { attachments, failed });
             return;
           }
 
@@ -3426,7 +3539,7 @@ export class DvaHubServer {
       if (method === 'POST' && pathname === '/api/v1/gateway/inbound') {
         const body = await this.readJsonBody<Partial<InboundEnvelope>>(
           req,
-          Math.ceil(MAX_ATTACHMENT_BYTES * 2),
+          MAX_INBOUND_BODY_BYTES,
         );
         const resolvedChannel = this.resolveClientChannel(req, body.channel);
         const headerDeviceId =
@@ -4394,10 +4507,13 @@ export class DvaHubServer {
       supportedChannels: ['web', 'h5', 'ios', 'feishu', 'car', 'cli'] as ChannelKind[],
       attachments: {
         enabled: true,
-        maxFiles: MAX_ATTACHMENTS_PER_MESSAGE,
+        maxFiles: null as number | null,
+        unlimited: true,
+        batchSize: ATTACHMENT_UPLOAD_BATCH_SIZE,
+        recommendedConcurrency: ATTACHMENT_UPLOAD_CONCURRENCY,
         maxFileBytes: MAX_ATTACHMENT_BYTES,
         acceptedMimeTypes: Object.keys(ACCEPTED_IMAGE_MIME_TO_EXT),
-        uploadModes: ['json', 'multipart', 'binary'],
+        uploadModes: ['json', 'multipart', 'binary', 'batch-json', 'batch-multipart'],
       },
     };
   }
@@ -4482,7 +4598,6 @@ export class DvaHubServer {
     }
 
     for (const rec of this.db.getAttachmentsByIds(ids)) {
-      if (records.length >= MAX_ATTACHMENTS_PER_MESSAGE) break;
       if (!seen.has(rec.attachmentId)) {
         seen.add(rec.attachmentId);
         records.push(rec);
@@ -4491,7 +4606,6 @@ export class DvaHubServer {
 
     if (Array.isArray(envelope.attachments)) {
       for (const item of envelope.attachments) {
-        if (records.length >= MAX_ATTACHMENTS_PER_MESSAGE) break;
         if (item.attachmentId && seen.has(item.attachmentId)) continue;
         let mime = normalizeImageMime(item.mimeType);
         let base64Str = (item.dataBase64 || '').trim();
@@ -4528,6 +4642,8 @@ export class DvaHubServer {
       dataUrl: string;
     }> = [];
     const taskAttachments: TaskAttachmentPayload[] = [];
+    let inlineBrainBytes = 0;
+    let inlineTaskBytes = 0;
 
     for (const rec of records) {
       const { storagePath, ...pub } = rec;
@@ -4535,13 +4651,20 @@ export class DvaHubServer {
       if (storagePath && fs.existsSync(storagePath)) {
         try {
           const bytes = fs.readFileSync(storagePath);
-          const b64 = bytes.toString('base64');
+          const includeBrainInline = inlineBrainBytes + bytes.length <= MAX_INLINE_BRAIN_IMAGES_BYTES;
+          const includeTaskInline =
+            bytes.length <= 4 * 1024 * 1024 &&
+            inlineTaskBytes + bytes.length <= MAX_INLINE_TASK_ATTACHMENTS_BYTES;
+          const b64 = includeBrainInline || includeTaskInline ? bytes.toString('base64') : '';
+          if (includeBrainInline) inlineBrainBytes += bytes.length;
+          if (includeTaskInline) inlineTaskBytes += bytes.length;
+
           brainImages.push({
             attachmentId: rec.attachmentId,
             fileName: rec.fileName,
             mimeType: rec.mimeType,
             storagePath,
-            dataUrl: `data:${rec.mimeType};base64,${b64}`,
+            dataUrl: includeBrainInline ? `data:${rec.mimeType};base64,${b64}` : '',
           });
           taskAttachments.push({
             attachmentId: rec.attachmentId,
@@ -4549,7 +4672,8 @@ export class DvaHubServer {
             mimeType: rec.mimeType,
             fileName: rec.fileName,
             sizeBytes: bytes.length,
-            ...(bytes.length <= 4 * 1024 * 1024 ? { dataBase64: b64 } : {}),
+            url: rec.url,
+            ...(includeTaskInline ? { dataBase64: b64 } : {}),
           });
         } catch {
           // ignore unreadable attachment file

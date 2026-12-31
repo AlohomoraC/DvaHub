@@ -2442,17 +2442,133 @@ html.is-keyboard-open .composer-wrap {
   display: none;
 }
 
+.composer-attachments-panel {
+  display: grid;
+  gap: 0.36rem;
+  margin-block-end: 0.25rem;
+}
+
+.composer-attachments-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  padding: 0 0.1rem;
+}
+
+.composer-att-status-wrap {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  min-inline-size: 0;
+  flex: 1 1 auto;
+}
+
+.composer-att-status {
+  font-size: 0.74rem;
+  line-height: 1.3;
+  color: var(--text-sub);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.composer-att-status.is-error {
+  color: var(--danger-color);
+  font-weight: 500;
+}
+
+/* Native <progress> styled per Modern Web Guidance */
+.composer-att-progress {
+  appearance: none;
+  border: 0 solid;
+  overflow: clip;
+  inline-size: clamp(4.5rem, 18vw, 8.5rem);
+  block-size: 0.28rem;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--border-color) 160%, transparent);
+  flex-shrink: 0;
+}
+
+.composer-att-progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+.composer-att-progress::-webkit-progress-value {
+  background: var(--text-main);
+  border-radius: 999px;
+  transition: inline-size 0.25s ease;
+}
+
+.composer-att-progress::-moz-progress-bar {
+  background: var(--text-main);
+  border-radius: 999px;
+  transition: inline-size 0.25s ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .composer-att-progress::-webkit-progress-value {
+    transition: none;
+  }
+  .composer-att-progress::-moz-progress-bar {
+    transition: none;
+  }
+}
+
+.composer-att-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  flex-shrink: 0;
+}
+
+.composer-att-action-btn {
+  border: 1px solid var(--border-color);
+  background: var(--bg-sidebar);
+  color: var(--text-sub);
+  font-size: 0.72rem;
+  line-height: 1;
+  padding: 0.28rem 0.52rem;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background-color 0.14s, color 0.14s, border-color 0.14s;
+}
+
+.composer-att-action-btn:hover {
+  background: var(--bg-elevated);
+  color: var(--text-main);
+}
+
+.composer-att-action-btn.is-danger {
+  color: var(--danger-color);
+}
+
+.composer-att-action-btn:focus-visible,
+.composer-att-remove:focus-visible,
+.composer-att-retry:focus-visible {
+  outline: 2px solid var(--text-main);
+  outline-offset: 1px;
+}
+
 .composer-attachments-strip {
   display: flex;
   align-items: center;
-  gap: 0.5rem;
+  gap: 0.48rem;
   overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x proximity;
   padding: 0.12rem 0.1rem 0.25rem;
-  scrollbar-width: none;
+  scrollbar-width: thin;
 }
 
 .composer-attachments-strip::-webkit-scrollbar {
-  display: none;
+  height: 4px;
+}
+
+.composer-attachments-strip::-webkit-scrollbar-thumb {
+  background: var(--border-color);
+  border-radius: 999px;
 }
 
 .composer-att-item {
@@ -2464,6 +2580,7 @@ html.is-keyboard-open .composer-wrap {
   background: var(--bg-sidebar);
   overflow: hidden;
   flex-shrink: 0;
+  scroll-snap-align: start;
 }
 
 .composer-att-item img {
@@ -2473,12 +2590,31 @@ html.is-keyboard-open .composer-wrap {
   object-fit: cover;
 }
 
+.composer-att-item.is-queued img,
 .composer-att-item.is-uploading img {
-  opacity: 0.5;
+  opacity: 0.48;
 }
 
 .composer-att-item.is-error {
   border-color: var(--danger-color);
+}
+
+.composer-att-item.is-error img {
+  opacity: 0.52;
+}
+
+.composer-att-queued-badge {
+  position: absolute;
+  inset-inline: 0.22rem;
+  inset-block-end: 0.22rem;
+  padding: 0.1rem 0.22rem;
+  border-radius: 0.35rem;
+  background: rgba(20, 20, 19, 0.72);
+  color: #ffffff;
+  font-size: 0.62rem;
+  line-height: 1.2;
+  text-align: center;
+  pointer-events: none;
 }
 
 .composer-att-spinner {
@@ -2487,6 +2623,7 @@ html.is-keyboard-open .composer-wrap {
   display: grid;
   place-items: center;
   background: rgba(20, 20, 19, 0.24);
+  pointer-events: none;
 }
 
 .composer-att-spinner::after {
@@ -2497,6 +2634,28 @@ html.is-keyboard-open .composer-wrap {
   border: 2px solid rgba(255, 255, 255, 0.4);
   border-top-color: #ffffff;
   animation: dva-spin 0.75s linear infinite;
+}
+
+.composer-att-retry {
+  position: absolute;
+  inset-block-end: 0.18rem;
+  inset-inline-start: 0.18rem;
+  inline-size: 1.3rem;
+  block-size: 1.3rem;
+  border-radius: 50%;
+  border: 0;
+  padding: 0;
+  background: var(--danger-color);
+  color: #ffffff;
+  font-size: 0.76rem;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.composer-att-retry:hover {
+  filter: brightness(0.92);
 }
 
 .composer-att-remove {
@@ -4318,6 +4477,27 @@ dialog::backdrop {
   margin-block-end: 0.45rem;
 }
 
+.msg-attachments-grid.is-large-batch {
+  grid-template-columns: repeat(auto-fill, minmax(76px, 1fr));
+  gap: 0.34rem;
+}
+
+.msg-attachments-fold {
+  margin-block: 0.2rem 0.45rem;
+}
+
+.msg-attachments-fold > summary {
+  cursor: pointer;
+  font-size: 0.76rem;
+  color: var(--text-sub);
+  user-select: none;
+  padding: 0.22rem 0;
+}
+
+.msg-attachments-fold[open] > summary {
+  margin-block-end: 0.35rem;
+}
+
 .msg-attachments-grid.is-single {
   display: flex;
 }
@@ -4580,6 +4760,15 @@ dialog::backdrop {
   .composer-attach-btn {
     min-inline-size: 2.35rem;
     block-size: 2.35rem;
+  }
+  .composer-att-action-btn {
+    min-block-size: 1.85rem;
+    padding: 0.32rem 0.62rem;
+  }
+  .composer-att-remove,
+  .composer-att-retry {
+    inline-size: 1.45rem;
+    block-size: 1.45rem;
   }
   .composer-collapse-btn,
   .send-btn {

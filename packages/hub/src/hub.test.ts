@@ -37,8 +37,17 @@ describe('@dva/hub control plane', () => {
   });
 
   afterEach(async () => {
-    await hub.stop();
-    fs.rmSync(tmpContextDir, { recursive: true, force: true });
+    try {
+      for (const conv of hub.db.listConversations(200)) {
+        await fetch(`${baseUrl}/api/v1/conversations/${encodeURIComponent(conv.conversationId)}`, {
+          method: 'DELETE',
+        }).catch(() => undefined);
+      }
+      assert.equal(hub.db.listConversations(200).length, 0, 'Test conversations must be cleaned up');
+    } finally {
+      await hub.stop();
+      fs.rmSync(tmpContextDir, { recursive: true, force: true });
+    }
   });
 
   it('transcribes WebM without dispatch, and routes MP4 once through the audio gateway', async () => {
@@ -480,11 +489,12 @@ describe('@dva/hub control plane', () => {
   });
 
   it('supports multi-client (web / h5 / ios) capabilities and JSON / multipart / binary image attachment uploads', async () => {
+    const attContextDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dva-att-ctx-'));
     const cfg = createDefaultHubConfig();
     cfg.server.listen = '127.0.0.1:0';
     cfg.server.db_path = ':memory:';
     cfg.server.admin_token = 'test-secret-token';
-    cfg.server.context_dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dva-att-ctx-'));
+    cfg.server.context_dir = attContextDir;
     cfg.models.router = {
       provider: 'mock',
       model: 'mock',
@@ -505,7 +515,13 @@ describe('@dva/hub control plane', () => {
         version: string;
         capabilities: {
           supportedChannels: string[];
-          attachments: { enabled: boolean; maxFiles: number; uploadModes: string[] };
+          attachments: {
+            enabled: boolean;
+            maxFiles: number | null;
+            unlimited: boolean;
+            batchSize: number;
+            uploadModes: string[];
+          };
         };
       };
       assert.equal(healthBody.version, product.version);
@@ -513,7 +529,12 @@ describe('@dva/hub control plane', () => {
       assert.ok(healthBody.capabilities.supportedChannels.includes('h5'));
       assert.ok(healthBody.capabilities.supportedChannels.includes('ios'));
       assert.equal(healthBody.capabilities.attachments.enabled, true);
+      assert.equal(healthBody.capabilities.attachments.maxFiles, null);
+      assert.equal(healthBody.capabilities.attachments.unlimited, true);
+      assert.equal(healthBody.capabilities.attachments.batchSize, 6);
       assert.ok(healthBody.capabilities.attachments.uploadModes.includes('binary'));
+      assert.ok(healthBody.capabilities.attachments.uploadModes.includes('batch-json'));
+      assert.ok(healthBody.capabilities.attachments.uploadModes.includes('batch-multipart'));
 
       // 1x1 PNG sample bytes
       const pngBytes = Buffer.from(
@@ -639,8 +660,113 @@ describe('@dva/hub control plane', () => {
         userMsg.meta?.attachments?.[0]?.attachmentId,
         jsonUploadBody.attachment.attachmentId,
       );
+
+      // 5. Batch JSON & batch multipart uploads + sending > 6 images (14 total) without truncation
+      const batchJsonRes = await fetch(`${baseUrl}/api/v1/attachments`, {
+        method: 'POST',
+        headers: {
+          ...authHeaders,
+          'Content-Type': 'application/json',
+          'X-Dva-Client': 'web',
+        },
+        body: JSON.stringify({
+          items: [
+            ...Array.from({ length: 6 }, (_, i) => ({
+              dataUrl: pngDataUrl,
+              fileName: `batch-json-${i + 1}.png`,
+              width: 1,
+              height: 1,
+            })),
+            // Include 1 invalid entry to verify partial failure isolation
+            { dataUrl: 'data:text/plain;base64,aGVsbG8=', fileName: 'bad.txt' },
+          ],
+        }),
+      });
+      assert.equal(batchJsonRes.status, 201);
+      const batchJsonBody = (await batchJsonRes.json()) as {
+        attachments: Array<{ attachmentId: string; fileName: string }>;
+        failed: Array<{ index: number; error: string }>;
+      };
+      assert.equal(batchJsonBody.attachments.length, 6);
+      assert.equal(batchJsonBody.failed.length, 1);
+      assert.equal(batchJsonBody.failed[0]?.index, 6);
+
+      const batchForm = new FormData();
+      for (let i = 0; i < 6; i++) {
+        batchForm.append(
+          'files',
+          new Blob([pngBytes], { type: 'image/png' }),
+          `batch-mp-${i + 1}.png`,
+        );
+      }
+      batchForm.append('channel', 'h5');
+      const batchMpRes = await fetch(`${baseUrl}/api/v1/attachments`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: batchForm,
+      });
+      assert.equal(batchMpRes.status, 201);
+      const batchMpBody = (await batchMpRes.json()) as {
+        attachments: Array<{ attachmentId: string; fileName: string }>;
+        failed: Array<{ index: number; error: string }>;
+      };
+      assert.equal(batchMpBody.attachments.length, 6);
+      assert.equal(batchMpBody.failed.length, 0);
+
+      const allFourteenIds = [
+        jsonUploadBody.attachment.attachmentId,
+        multipartBody.attachment.attachmentId,
+        ...batchJsonBody.attachments.map((a) => a.attachmentId),
+        ...batchMpBody.attachments.map((a) => a.attachmentId),
+      ];
+      assert.equal(allFourteenIds.length, 14);
+
+      const manyInboundRes = await fetch(`${baseUrl}/api/v1/gateway/inbound`, {
+        method: 'POST',
+        headers: {
+          ...authHeaders,
+          'Content-Type': 'application/json',
+          'X-Dva-Client': 'web',
+        },
+        body: JSON.stringify({
+          inputModality: 'text',
+          text: '请帮我汇总这 14 张图',
+          attachmentIds: allFourteenIds,
+        }),
+      });
+      assert.equal(manyInboundRes.status, 200);
+      const manyInboundBody = (await manyInboundRes.json()) as {
+        conversationId: string;
+        intent: string;
+      };
+      const manyMsgsRes = await fetch(
+        `${baseUrl}/api/v1/threads/${encodeURIComponent(manyInboundBody.conversationId)}/messages`,
+        { headers: authHeaders },
+      );
+      assert.equal(manyMsgsRes.status, 200);
+      const manyMsgsBody = (await manyMsgsRes.json()) as {
+        messages: Array<{
+          role: string;
+          meta: { attachments?: Array<{ attachmentId: string }> } | null;
+        }>;
+      };
+      const manyUserMsg = manyMsgsBody.messages.find((m) => m.role === 'user');
+      assert.ok(manyUserMsg);
+      assert.equal(manyUserMsg.meta?.attachments?.length, 14);
+      assert.deepEqual(
+        manyUserMsg.meta?.attachments?.map((a) => a.attachmentId),
+        allFourteenIds,
+      );
     } finally {
+      for (const conv of hub.db.listConversations(200)) {
+        await fetch(`${baseUrl}/api/v1/conversations/${encodeURIComponent(conv.conversationId)}`, {
+          method: 'DELETE',
+          headers: authHeaders,
+        }).catch(() => undefined);
+      }
+      assert.equal(hub.db.listConversations(200).length, 0);
       await hub.stop();
+      fs.rmSync(attContextDir, { recursive: true, force: true });
     }
   });
 
@@ -715,6 +841,13 @@ describe('@dva/hub control plane', () => {
       assert.equal(userMsgs.length, 1);
       assert.equal(assistantMsgs.length, 1);
     } finally {
+      for (const conv of testHub.db.listConversations(200)) {
+        await fetch(`${testBaseUrl}/api/v1/conversations/${encodeURIComponent(conv.conversationId)}`, {
+          method: 'DELETE',
+          headers: { Authorization: 'Bearer test-secret-token' },
+        }).catch(() => undefined);
+      }
+      assert.equal(testHub.db.listConversations(200).length, 0);
       await testHub.stop();
     }
   });

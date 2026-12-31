@@ -63,6 +63,7 @@ export interface AgentDriver {
   doctor(): Promise<DriverHealthReport>;
   runTurn(input: DriverStartTurnInput): Promise<DriverTurnResult>;
   interrupt(sessionRefId: string, nativeSessionId: string): Promise<boolean>;
+  deleteSession?(nativeSessionId: string): Promise<boolean>;
   dispose?(): Promise<void>;
 }
 

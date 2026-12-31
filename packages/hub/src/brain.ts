@@ -2059,18 +2059,23 @@ export class DualTierBrain {
       return text;
     }
 
-    const userMessageContent: ChatMessageContent =
-      validImages.length > 0
-        ? [
-            { type: 'text', text: userPrompt },
-            ...validImages
-              .filter((img) => Boolean(img.dataUrl))
-              .map((img) => ({
-                type: 'image_url' as const,
-                image_url: { url: img.dataUrl },
-              })),
-          ]
+    const inlineVisionImages = validImages.filter((img) => Boolean(img.dataUrl));
+    const omittedInlineCount = validImages.length - inlineVisionImages.length;
+    const visionTextPrompt =
+      omittedInlineCount > 0
+        ? `${userPrompt}\n\n[注：用户共附带 ${validImages.length} 张图片，受单次 HTTP 视觉请求体积限制，当前已内联载入前 ${inlineVisionImages.length} 张，其余 ${omittedInlineCount} 张仅列出文件名]`
         : userPrompt;
+
+    const userMessageContent: ChatMessageContent =
+      inlineVisionImages.length > 0
+        ? [
+            { type: 'text', text: visionTextPrompt },
+            ...inlineVisionImages.map((img) => ({
+              type: 'image_url' as const,
+              image_url: { url: img.dataUrl },
+            })),
+          ]
+        : visionTextPrompt;
 
     const normalizedCfg = this.normalizeSlotConfig(cfg);
     if (streamCallbacks) {
@@ -2197,6 +2202,37 @@ export class DualTierBrain {
       let resultErr = '';
       let stderrText = '';
       let stdoutBuf = '';
+      let discoveredConversationId = '';
+      let cleanedUpConversation = false;
+
+      const cleanupEphemeralConversation = () => {
+        if (cleanedUpConversation || !discoveredConversationId) return;
+        cleanedUpConversation = true;
+        try {
+          const cleaner = spawn(
+            runner.command,
+            [...runner.prefixArgs, 'conversations', 'clean', '--yes', discoveredConversationId],
+            {
+              cwd: os.tmpdir(),
+              env: { ...process.env, HOME: process.env.HOME || os.homedir() },
+              stdio: 'ignore',
+            },
+          );
+          cleaner.on('error', () => undefined);
+          const cleanTimer = setTimeout(() => {
+            try {
+              cleaner.kill('SIGKILL');
+            } catch {
+              // ignore
+            }
+          }, 8000);
+          cleanTimer.unref();
+          cleaner.on('close', () => clearTimeout(cleanTimer));
+          cleaner.unref();
+        } catch {
+          // ignore cleanup failure
+        }
+      };
 
       const timer = setTimeout(() => {
         try {
@@ -2204,6 +2240,7 @@ export class DualTierBrain {
         } catch {
           // ignore
         }
+        cleanupEphemeralConversation();
         reject(new Error(`Local Gemini inference timed out after ${timeoutMs}ms`));
       }, timeoutMs);
 
@@ -2214,6 +2251,7 @@ export class DualTierBrain {
         } catch {
           // ignore
         }
+        cleanupEphemeralConversation();
         reject(new Error('DVA_ABORTED'));
       };
       streamCallbacks?.signal?.addEventListener('abort', onAbort, { once: true });
@@ -2223,8 +2261,14 @@ export class DualTierBrain {
         if (!trimmed) return;
         try {
           const ev = JSON.parse(trimmed) as Record<string, unknown>;
+          if (typeof ev.conversation_id === 'string' && ev.conversation_id) {
+            discoveredConversationId = ev.conversation_id;
+          }
           if (ev.event === 'step_update' && ev.step_update && typeof ev.step_update === 'object') {
             const su = ev.step_update as Record<string, unknown>;
+            if (typeof su.conversation_id === 'string' && su.conversation_id) {
+              discoveredConversationId = su.conversation_id;
+            }
             if (
               su.step_type === 'agent_response' &&
               typeof su.text_delta === 'string' &&
@@ -2235,6 +2279,9 @@ export class DualTierBrain {
             }
           } else if (ev.event === 'result' && ev.result && typeof ev.result === 'object') {
             const res = ev.result as Record<string, unknown>;
+            if (typeof res.conversation_id === 'string' && res.conversation_id) {
+              discoveredConversationId = res.conversation_id;
+            }
             if (typeof res.response === 'string') {
               finalResultResponse = res.response;
             }
@@ -2264,6 +2311,7 @@ export class DualTierBrain {
       child.on('error', (err) => {
         clearTimeout(timer);
         staged.cleanup();
+        cleanupEphemeralConversation();
         reject(err);
       });
 
@@ -2271,11 +2319,12 @@ export class DualTierBrain {
         clearTimeout(timer);
         staged.cleanup();
         streamCallbacks?.signal?.removeEventListener('abort', onAbort);
+        if (stdoutBuf.trim()) handleLine(stdoutBuf);
+        cleanupEphemeralConversation();
         if (streamCallbacks?.signal?.aborted) {
           reject(new Error('DVA_ABORTED'));
           return;
         }
-        if (stdoutBuf.trim()) handleLine(stdoutBuf);
         const out = (accumulated || finalResultResponse).trim();
         if (code === 0 && !resultErr && out) {
           if (!accumulated && finalResultResponse.trim()) {
@@ -2555,9 +2604,17 @@ export class DualTierBrain {
 
     const attachmentSummary =
       options.attachments && options.attachments.length > 0
-        ? `\n用户本轮附带图片 (${options.attachments.length} 张): ${options.attachments
-            .map((a) => `${a.fileName} (${a.mimeType})`)
-            .join('、')}`
+        ? (() => {
+            const previewList = options.attachments
+              .slice(0, 20)
+              .map((a) => `${a.fileName} (${a.mimeType})`)
+              .join('、');
+            const suffix =
+              options.attachments.length > 20
+                ? ` 等共 ${options.attachments.length} 张`
+                : '';
+            return `\n用户本轮附带图片 (${options.attachments.length} 张): ${previewList}${suffix}`;
+          })()
         : '';
 
     const userPrompt = [

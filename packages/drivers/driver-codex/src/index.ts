@@ -140,6 +140,34 @@ export class CodexAppServerDriver implements AgentDriver {
     }
   }
 
+  private isInternalProbeTask(taskId: string): boolean {
+    return (
+      taskId.startsWith('bench_') ||
+      taskId.startsWith('brain_infer_') ||
+      taskId.startsWith('plan_')
+    );
+  }
+
+  async deleteSession(nativeSessionId: string): Promise<boolean> {
+    const threadId = (nativeSessionId || '').trim();
+    if (!threadId || !this.proc) return false;
+    this.turnsByThread.delete(threadId);
+    for (const [sessRef, mapped] of this.sessionToThread.entries()) {
+      if (mapped === threadId) this.sessionToThread.delete(sessRef);
+    }
+    try {
+      await this.callAppServer('thread/delete', { threadId }, 5000);
+      return true;
+    } catch {
+      try {
+        await this.callAppServer('thread/archive', { threadId }, 5000);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  }
+
   async runTurn(input: DriverStartTurnInput): Promise<DriverTurnResult> {
     this.abortedSessions.delete(input.sessionRefId);
     await this.ensureAppServerStarted();
@@ -152,13 +180,10 @@ export class CodexAppServerDriver implements AgentDriver {
     }
 
     const developerInstructions = this.buildDeveloperInstructions(input);
+    const isInternalProbe = this.isInternalProbeTask(input.taskId);
     let threadId = input.nativeSessionId;
 
     if (!threadId || input.mode === 'new') {
-      const isInternalProbe =
-        input.taskId.startsWith('bench_') ||
-        input.taskId.startsWith('brain_infer_') ||
-        input.taskId.startsWith('plan_');
       const started = (await this.callAppServer('thread/start', {
         cwd: input.cwd,
         ...(isInternalProbe ? { ephemeral: true } : {}),
@@ -194,6 +219,7 @@ export class CodexAppServerDriver implements AgentDriver {
       } catch {
         const started = (await this.callAppServer('thread/start', {
           cwd: input.cwd,
+          ...(isInternalProbe ? { ephemeral: true } : {}),
           sandbox: input.readOnly ? 'read-only' : 'workspace-write',
           approvalPolicy: 'on-request',
           developerInstructions,
@@ -204,6 +230,9 @@ export class CodexAppServerDriver implements AgentDriver {
 
     this.sessionToThread.set(input.sessionRefId, threadId);
     if (this.abortedSessions.delete(input.sessionRefId)) {
+      if (isInternalProbe) {
+        await this.deleteSession(threadId).catch(() => false);
+      }
       return {
         nativeSessionId: threadId,
         status: 'parked',
@@ -240,29 +269,35 @@ export class CodexAppServerDriver implements AgentDriver {
       turnParams.model = targetModel;
     }
 
-    const turnStarted = (await this.callAppServer('turn/start', turnParams)) as {
-      turn?: { id?: string };
-    };
+    try {
+      const turnStarted = (await this.callAppServer('turn/start', turnParams)) as {
+        turn?: { id?: string };
+      };
 
-    const active = this.turnsByThread.get(threadId);
-    if (active && turnStarted?.turn?.id) {
-      active.turnId = turnStarted.turn.id;
-      if (this.abortedSessions.delete(input.sessionRefId)) {
-        await this.callAppServer(
-          'turn/interrupt',
-          { threadId, turnId: active.turnId },
-          3000,
-        ).catch(() => undefined);
-        this.turnsByThread.delete(threadId);
-        active.resolve({
-          nativeSessionId: threadId,
-          status: 'parked',
-          finalSummaryMd: '任务已手动终止。',
-        });
+      const active = this.turnsByThread.get(threadId);
+      if (active && turnStarted?.turn?.id) {
+        active.turnId = turnStarted.turn.id;
+        if (this.abortedSessions.delete(input.sessionRefId)) {
+          await this.callAppServer(
+            'turn/interrupt',
+            { threadId, turnId: active.turnId },
+            3000,
+          ).catch(() => undefined);
+          this.turnsByThread.delete(threadId);
+          active.resolve({
+            nativeSessionId: threadId,
+            status: 'parked',
+            finalSummaryMd: '任务已手动终止。',
+          });
+        }
+      }
+
+      return await completionPromise;
+    } finally {
+      if (isInternalProbe && threadId) {
+        await this.deleteSession(threadId).catch(() => false);
       }
     }
-
-    return completionPromise;
   }
 
   async interrupt(sessionRefId: string, nativeSessionId: string): Promise<boolean> {

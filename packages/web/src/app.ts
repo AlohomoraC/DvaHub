@@ -7,6 +7,16 @@ import {
   type SemanticTaskProgress,
 } from './task-progress.js';
 import {
+  AttachmentUploadQueue,
+  DEFAULT_ATTACHMENT_BATCH_SIZE,
+  DEFAULT_ATTACHMENT_CONCURRENCY,
+  MAX_ATTACHMENT_UPLOAD_BYTES,
+  estimateDataUrlBytes,
+  formatAttachmentProgressSummary,
+  type AttachmentQueueProgress,
+  type ComposerAttachmentItem,
+} from './attachment-queue.js';
+import {
   DESKTOP_HOLD_THRESHOLD_MS,
   transcribeIntoDraft,
   PTT_MAX_DURATION_MS,
@@ -111,18 +121,6 @@ interface MessageAttachment {
   height?: number | null;
   url: string;
   createdAt?: number;
-}
-
-interface PendingComposerAttachment {
-  localId: string;
-  previewUrl: string;
-  fileName: string;
-  mimeType: string;
-  width?: number | null;
-  height?: number | null;
-  status: 'uploading' | 'ready' | 'error';
-  attachment?: MessageAttachment;
-  error?: string;
 }
 
 interface ThreadMessageRecord {
@@ -629,7 +627,25 @@ const voicePlayer = new VoiceAudioPlayer({
     patchVoiceButtonsInPlace();
   },
 });
-let pendingComposerAttachments: PendingComposerAttachment[] = [];
+let lastAttachmentProgressWasActive = false;
+const composerAttachmentQueue = new AttachmentUploadQueue({
+  batchSize: DEFAULT_ATTACHMENT_BATCH_SIZE,
+  concurrency: DEFAULT_ATTACHMENT_CONCURRENCY,
+  uploadFile: (file, signal) => uploadSingleComposerFile(file, signal),
+  onChange: (items, progress) => {
+    renderComposerAttachments(items, progress);
+    if (lastAttachmentProgressWasActive && !progress.active && progress.failed > 0) {
+      showBannerError(
+        `部分图片上传失败 · ${progress.failed}/${progress.total} 张，可点击重试`,
+        () => {
+          clearBannerError();
+          composerAttachmentQueue.retryFailed();
+        },
+      );
+    }
+    lastAttachmentProgressWasActive = progress.active;
+  },
+});
 let liveStreamRafId: number | null = null;
 let liveElapsedTimerId: number | null = null;
 let lastPatchedStreamContent = '';
@@ -1817,19 +1833,27 @@ function extractMessageAttachments(meta: Record<string, unknown> | null | undefi
 
 function buildMessageAttachmentsHtml(attachments: MessageAttachment[]): string {
   if (attachments.length === 0) return '';
-  const singleClass = attachments.length === 1 ? ' is-single' : '';
-  const tiles = attachments
-    .map((att) => {
-      const src = resolveAttachmentImgSrc(att.url);
-      const caption = att.fileName || '图片';
-      const dimAttrs =
-        att.width && att.height ? ` width="${att.width}" height="${att.height}"` : '';
-      return `<button type="button" class="msg-attachment-thumb" data-lightbox-src="${escapeHtml(src)}" data-lightbox-caption="${escapeHtml(caption)}" aria-label="查看大图 ${escapeHtml(caption)}">
+  const renderTile = (att: MessageAttachment): string => {
+    const src = resolveAttachmentImgSrc(att.url);
+    const caption = att.fileName || '图片';
+    const dimAttrs =
+      att.width && att.height ? ` width="${att.width}" height="${att.height}"` : '';
+    return `<button type="button" class="msg-attachment-thumb" data-lightbox-src="${escapeHtml(src)}" data-lightbox-caption="${escapeHtml(caption)}" aria-label="查看大图 ${escapeHtml(caption)}">
         <img src="${escapeHtml(src)}" alt="${escapeHtml(caption)}" loading="lazy" decoding="async"${dimAttrs}>
       </button>`;
-    })
-    .join('');
-  return `<div class="msg-attachments-grid${singleClass}">${tiles}</div>`;
+  };
+  if (attachments.length === 1) {
+    return `<div class="msg-attachments-grid is-single">${renderTile(attachments[0]!)}</div>`;
+  }
+  const largeCls = attachments.length > 6 ? ' is-large-batch' : '';
+  const INLINE_PREVIEW_CAP = 12;
+  if (attachments.length <= INLINE_PREVIEW_CAP) {
+    return `<div class="msg-attachments-grid${largeCls}">${attachments.map(renderTile).join('')}</div>`;
+  }
+  const headTiles = attachments.slice(0, INLINE_PREVIEW_CAP).map(renderTile).join('');
+  const rest = attachments.slice(INLINE_PREVIEW_CAP);
+  const restTiles = rest.map(renderTile).join('');
+  return `<div class="msg-attachments-grid${largeCls}">${headTiles}</div><details class="msg-attachments-fold"><summary>展开其余 ${rest.length} 张 · 共 ${attachments.length} 张</summary><div class="msg-attachments-grid${largeCls}">${restTiles}</div></details>`;
 }
 
 function openImageLightbox(src: string, caption: string = ''): void {
@@ -2091,138 +2115,174 @@ async function prepareComposerImage(file: File): Promise<{
   }
 }
 
-function renderComposerAttachmentsStrip(): void {
+function renderComposerAttachments(
+  items: readonly ComposerAttachmentItem[] = composerAttachmentQueue.getItems(),
+  progress: AttachmentQueueProgress = composerAttachmentQueue.getProgress(),
+): void {
+  const panel = document.getElementById('composer-attachments-panel');
+  const bar = document.getElementById('composer-attachments-bar');
+  const statusEl = document.getElementById('composer-attachments-status');
+  const progressEl = document.getElementById('composer-attachments-progress') as HTMLProgressElement | null;
+  const retryFailedBtn = document.getElementById('btn-retry-failed-att');
+  const clearFailedBtn = document.getElementById('btn-clear-failed-att');
+  const clearAllBtn = document.getElementById('btn-clear-all-att');
   const strip = document.getElementById('composer-attachments-strip');
-  if (!strip) return;
-  if (pendingComposerAttachments.length === 0) {
-    strip.hidden = true;
+  if (!panel || !strip) return;
+
+  if (items.length === 0) {
+    panel.hidden = true;
     strip.innerHTML = '';
+    if (bar) bar.hidden = true;
+    if (statusEl) statusEl.textContent = '';
+    if (progressEl) progressEl.hidden = true;
     return;
   }
-  strip.hidden = false;
-  strip.innerHTML = pendingComposerAttachments
-    .map((item) => {
-      const stateCls =
-        item.status === 'uploading'
-          ? ' is-uploading'
-          : item.status === 'error'
-            ? ' is-error'
-            : '';
-      return `<div class="composer-att-item${stateCls}" title="${escapeHtml(item.error || item.fileName)}">
-        <img src="${escapeHtml(item.previewUrl)}" alt="${escapeHtml(item.fileName)}">
-        ${item.status === 'uploading' ? '<span class="composer-att-spinner" aria-label="上传中"></span>' : ''}
-        <button type="button" class="composer-att-remove" data-remove-att="${escapeHtml(item.localId)}" aria-label="移除图片">✕</button>
-      </div>`;
-    })
-    .join('');
+
+  panel.hidden = false;
+  const showBar = progress.active || progress.failed > 0 || progress.total > 1;
+  if (bar) bar.hidden = !showBar;
+  if (statusEl) {
+    statusEl.textContent = showBar ? formatAttachmentProgressSummary(progress) : '';
+    statusEl.classList.toggle('is-error', !progress.active && progress.failed > 0);
+  }
+  if (progressEl) {
+    progressEl.hidden = !progress.active;
+    if (progress.active) {
+      progressEl.max = Math.max(1, progress.total);
+      progressEl.value = progress.settled;
+    }
+  }
+  if (retryFailedBtn) retryFailedBtn.hidden = progress.active || progress.failed === 0;
+  if (clearFailedBtn) clearFailedBtn.hidden = progress.active || progress.failed === 0;
+  if (clearAllBtn) clearAllBtn.hidden = !showBar;
+
+  // Fine-grained DOM reconciliation so <img> thumbnails never reload or flicker across large batches
+  const existingById = new Map<string, HTMLElement>();
+  for (const child of Array.from(strip.children)) {
+    const el = child as HTMLElement;
+    const id = el.dataset.localId;
+    if (id) existingById.set(id, el);
+  }
+  const activeIds = new Set(items.map((x) => x.localId));
+  for (const [id, el] of existingById.entries()) {
+    if (!activeIds.has(id)) {
+      el.remove();
+      existingById.delete(id);
+    }
+  }
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!;
+    let el = existingById.get(item.localId);
+    if (!el) {
+      el = document.createElement('div');
+      el.className = 'composer-att-item';
+      el.dataset.localId = item.localId;
+      el.innerHTML = `<img loading="lazy" decoding="async" src="${escapeHtml(item.previewUrl)}" alt="${escapeHtml(item.fileName)}">
+        <span class="composer-att-queued-badge" hidden>待传</span>
+        <span class="composer-att-spinner" aria-label="上传中" hidden></span>
+        <button type="button" class="composer-att-retry" data-retry-att="${escapeHtml(item.localId)}" aria-label="重试上传" title="重试上传" hidden>↻</button>
+        <button type="button" class="composer-att-remove" data-remove-att="${escapeHtml(item.localId)}" aria-label="移除图片">✕</button>`;
+      strip.appendChild(el);
+    }
+
+    el.classList.toggle('is-queued', item.status === 'queued');
+    el.classList.toggle('is-uploading', item.status === 'uploading');
+    el.classList.toggle('is-error', item.status === 'error');
+    el.title = item.error ? `${item.fileName} · ${item.error}` : item.fileName;
+
+    const queuedBadge = el.querySelector<HTMLElement>('.composer-att-queued-badge');
+    if (queuedBadge) queuedBadge.hidden = item.status !== 'queued';
+
+    const spinner = el.querySelector<HTMLElement>('.composer-att-spinner');
+    if (spinner) spinner.hidden = item.status !== 'uploading';
+
+    const retryBtn = el.querySelector<HTMLButtonElement>('.composer-att-retry');
+    if (retryBtn) retryBtn.hidden = item.status !== 'error';
+  }
 }
 
 function clearComposerAttachments(): void {
-  for (const item of pendingComposerAttachments) {
-    if (item.previewUrl.startsWith('blob:')) {
-      URL.revokeObjectURL(item.previewUrl);
-    }
-  }
-  pendingComposerAttachments = [];
-  renderComposerAttachmentsStrip();
+  lastAttachmentProgressWasActive = false;
+  composerAttachmentQueue.clear();
 }
 
-async function uploadComposerFiles(
+async function uploadSingleComposerFile(
+  file: File,
+  signal: AbortSignal,
+): Promise<MessageAttachment> {
+  const prepared = await prepareComposerImage(file);
+  if (signal.aborted) {
+    throw new DOMException('Upload aborted', 'AbortError');
+  }
+
+  let res: Response;
+  if (prepared.dataUrl) {
+    const encodedBytes = estimateDataUrlBytes(prepared.dataUrl);
+    if (encodedBytes > MAX_ATTACHMENT_UPLOAD_BYTES) {
+      throw new Error('单张图片不能超过 10MB');
+    }
+    res = await apiFetch('/api/v1/attachments', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal,
+      body: JSON.stringify({
+        dataUrl: prepared.dataUrl,
+        mimeType: prepared.mimeType,
+        fileName: prepared.fileName,
+        width: prepared.width,
+        height: prepared.height,
+        channel: CLIENT_SOURCE.channel,
+        sourceDeviceId: CLIENT_SOURCE.deviceId,
+      }),
+    });
+  } else {
+    const uploadBlob = prepared.rawFile || file;
+    if (uploadBlob.size > MAX_ATTACHMENT_UPLOAD_BYTES) {
+      throw new Error('单张图片不能超过 10MB');
+    }
+    const fd = new FormData();
+    fd.append('file', uploadBlob, prepared.fileName);
+    if (prepared.width) fd.append('width', String(prepared.width));
+    if (prepared.height) fd.append('height', String(prepared.height));
+    fd.append('channel', CLIENT_SOURCE.channel);
+    fd.append('sourceDeviceId', CLIENT_SOURCE.deviceId);
+    res = await apiFetch('/api/v1/attachments', {
+      method: 'POST',
+      signal,
+      body: fd,
+    });
+  }
+  const out = (await res.json().catch(() => ({}))) as {
+    attachment?: MessageAttachment;
+    error?: string;
+  };
+  if (!res.ok || !out.attachment) {
+    throw new Error(out.error || `上传失败 · HTTP ${res.status}`);
+  }
+  return out.attachment;
+}
+
+function uploadComposerFiles(
   fileList: FileList | File[],
   opts: { fromPicker?: boolean } = {},
-): Promise<void> {
-  const files = Array.from(fileList).filter((f) => {
-    const t = (f.type || '').toLowerCase();
-    if (t.startsWith('image/') || /\.(png|jpe?g|webp|gif|heic|heif)$/i.test(f.name)) {
-      return true;
-    }
-    // Some Android/WeChat H5 camera pickers return empty MIME type & extensionless filename
-    return Boolean(opts.fromPicker && f.size > 0 && !t);
-  });
+): void {
+  const files = Array.from(fileList);
   if (files.length === 0) return;
-  if (isMobileViewport()) {
-    setMobileComposerOpen(true, { focus: false });
-  }
 
-  const MAX_FILES = 6;
-  const remaining = MAX_FILES - pendingComposerAttachments.length;
-  if (remaining <= 0) {
-    showBannerError(`单条消息最多附带 ${MAX_FILES} 张图片`);
-    return;
-  }
-  const batch = files.slice(0, remaining);
-  if (files.length > remaining) {
-    showBannerError(`最多同时上传 ${MAX_FILES} 张图片，已选取前 ${remaining} 张`);
-  } else {
-    clearBannerError();
-  }
-
-  for (const file of batch) {
-    if (file.size > 12 * 1024 * 1024) {
-      showBannerError(`图片「${file.name}」超过 10MB 限制`);
-      continue;
+  const result = composerAttachmentQueue.enqueue(files, opts);
+  if (result.accepted > 0 || result.rejectedOversize > 0) {
+    if (isMobileViewport()) {
+      setMobileComposerOpen(true, { focus: false });
     }
-    const localId = `loc_${Math.random().toString(36).slice(2, 10)}`;
-    const previewUrl = URL.createObjectURL(file);
-    const entry: PendingComposerAttachment = {
-      localId,
-      previewUrl,
-      fileName: file.name || 'image.png',
-      mimeType: file.type || 'image/png',
-      status: 'uploading',
-    };
-    pendingComposerAttachments.push(entry);
-    renderComposerAttachmentsStrip();
+  }
 
-    void (async () => {
-      try {
-        const prepared = await prepareComposerImage(file);
-        let res: Response;
-        if (prepared.dataUrl) {
-          res = await apiFetch('/api/v1/attachments', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              dataUrl: prepared.dataUrl,
-              mimeType: prepared.mimeType,
-              fileName: prepared.fileName,
-              width: prepared.width,
-              height: prepared.height,
-              channel: CLIENT_SOURCE.channel,
-              sourceDeviceId: CLIENT_SOURCE.deviceId,
-            }),
-          });
-        } else {
-          const fd = new FormData();
-          fd.append('file', prepared.rawFile || file, prepared.fileName);
-          if (prepared.width) fd.append('width', String(prepared.width));
-          if (prepared.height) fd.append('height', String(prepared.height));
-          fd.append('channel', CLIENT_SOURCE.channel);
-          fd.append('sourceDeviceId', CLIENT_SOURCE.deviceId);
-          res = await apiFetch('/api/v1/attachments', {
-            method: 'POST',
-            body: fd,
-          });
-        }
-        const out = (await res.json().catch(() => ({}))) as {
-          attachment?: MessageAttachment;
-          error?: string;
-        };
-        if (!res.ok || !out.attachment) {
-          throw new Error(out.error || `上传失败 · HTTP ${res.status}`);
-        }
-        entry.status = 'ready';
-        entry.attachment = out.attachment;
-        entry.width = out.attachment.width;
-        entry.height = out.attachment.height;
-      } catch (err) {
-        entry.status = 'error';
-        entry.error = err instanceof Error ? err.message : '图片上传失败';
-        showBannerError(entry.error);
-      } finally {
-        renderComposerAttachmentsStrip();
-      }
-    })();
+  if (result.rejectedOversize > 0) {
+    showBannerError(`已跳过 ${result.rejectedOversize} 张超过 30MB 的超大图片`);
+  } else if (result.accepted === 0 && result.ignoredNonImage > 0) {
+    showBannerError('请选择有效的图片文件');
+  } else if (result.accepted > 0 && !composerAttachmentQueue.hasFailedItems()) {
+    clearBannerError();
   }
 }
 
@@ -2545,7 +2605,7 @@ async function selectThread(threadId: string): Promise<void> {
   setMobileSidebarOpen(false);
   if (isMobileViewport()) {
     const inputEl = document.getElementById('dispatch-input') as HTMLTextAreaElement | null;
-    if (!inputEl?.value.trim() && pendingComposerAttachments.length === 0) {
+    if (!inputEl?.value.trim() && composerAttachmentQueue.getItems().length === 0) {
       setMobileComposerOpen(false);
     }
   }
@@ -6323,7 +6383,7 @@ async function init(): Promise<void> {
     const target = ev.target instanceof Element ? ev.target : null;
     if (target?.closest('button, a, summary, input, textarea, [data-reply-task]')) return;
     const inputEl = document.getElementById('dispatch-input') as HTMLTextAreaElement | null;
-    if (!inputEl?.value.trim() && pendingComposerAttachments.length === 0 && !replyTargetTaskId) {
+    if (!inputEl?.value.trim() && composerAttachmentQueue.getItems().length === 0 && !replyTargetTaskId) {
       setMobileComposerOpen(false);
     }
   });
@@ -7372,20 +7432,36 @@ async function init(): Promise<void> {
   const imageInput = document.getElementById('composer-image-input') as HTMLInputElement | null;
   imageInput?.addEventListener('change', () => {
     if (imageInput.files && imageInput.files.length > 0) {
-      void uploadComposerFiles(imageInput.files, { fromPicker: true });
+      const picked = Array.from(imageInput.files);
       imageInput.value = '';
+      uploadComposerFiles(picked, { fromPicker: true });
     }
   });
   document.getElementById('composer-attachments-strip')?.addEventListener('click', (ev) => {
-    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-remove-att]');
-    if (!btn?.dataset.removeAtt) return;
-    const id = btn.dataset.removeAtt;
-    const removed = pendingComposerAttachments.find((x) => x.localId === id);
-    if (removed?.previewUrl.startsWith('blob:')) {
-      URL.revokeObjectURL(removed.previewUrl);
+    const target = ev.target as HTMLElement;
+    const removeBtn = target.closest<HTMLButtonElement>('[data-remove-att]');
+    if (removeBtn?.dataset.removeAtt) {
+      composerAttachmentQueue.remove(removeBtn.dataset.removeAtt);
+      if (!composerAttachmentQueue.hasFailedItems()) clearBannerError();
+      return;
     }
-    pendingComposerAttachments = pendingComposerAttachments.filter((x) => x.localId !== id);
-    renderComposerAttachmentsStrip();
+    const retryBtn = target.closest<HTMLButtonElement>('[data-retry-att]');
+    if (retryBtn?.dataset.retryAtt) {
+      clearBannerError();
+      composerAttachmentQueue.retryItem(retryBtn.dataset.retryAtt);
+    }
+  });
+  document.getElementById('btn-retry-failed-att')?.addEventListener('click', () => {
+    clearBannerError();
+    composerAttachmentQueue.retryFailed();
+  });
+  document.getElementById('btn-clear-failed-att')?.addEventListener('click', () => {
+    composerAttachmentQueue.removeFailed();
+    clearBannerError();
+  });
+  document.getElementById('btn-clear-all-att')?.addEventListener('click', () => {
+    clearComposerAttachments();
+    clearBannerError();
   });
 
   const dispatchFormEl = document.getElementById('dispatch-form') as HTMLFormElement | null;
@@ -7437,7 +7513,7 @@ async function init(): Promise<void> {
   });
   document.getElementById('dispatch-form')?.addEventListener('click', (ev) => {
     const el = ev.target instanceof Element ? ev.target : null;
-    if (!el || el.closest('button, label, input, .composer-attach-btn, .composer-model-wrap, .composer-attachments-strip, textarea')) return;
+    if (!el || el.closest('button, label, input, .composer-attach-btn, .composer-model-wrap, .composer-attachments-panel, .composer-attachments-strip, textarea')) return;
     dispatchInput.focus();
   });
   const supportsFieldSizing = CSS.supports('field-sizing', 'content');
@@ -7462,13 +7538,24 @@ async function init(): Promise<void> {
     const originThreadId = activeThreadId;
     if (voiceRecordingActive || voiceAsr || getActiveStreamForThread(originThreadId)) return;
     const text = dispatchInput.value.trim();
-    if (pendingComposerAttachments.some((a) => a.status === 'uploading')) {
-      showBannerError('图片仍在上传中，请稍候片刻再发送');
+    const attProgress = composerAttachmentQueue.getProgress();
+    if (attProgress.active) {
+      showBannerError(
+        `图片分批上传中 · 已完成 ${attProgress.settled}/${attProgress.total}，请等待上传完成后发送`,
+      );
       return;
     }
-    const readyAttachments = pendingComposerAttachments
-      .filter((a) => a.status === 'ready' && a.attachment)
-      .map((a) => a.attachment!);
+    if (attProgress.failed > 0) {
+      showBannerError(
+        `有 ${attProgress.failed} 张图片上传失败，请重试或移除失败项后再发送`,
+        () => {
+          clearBannerError();
+          composerAttachmentQueue.retryFailed();
+        },
+      );
+      return;
+    }
+    const readyAttachments = composerAttachmentQueue.getReadyAttachments();
     if (!text && readyAttachments.length === 0) return;
 
     const fromVoice = dictatedDraft;

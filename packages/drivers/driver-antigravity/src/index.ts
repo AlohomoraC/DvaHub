@@ -206,6 +206,43 @@ export class AntigravityConversationDriver implements AgentDriver {
     }
   }
 
+  private isInternalProbeTask(taskId: string): boolean {
+    return (
+      taskId.startsWith('bench_') ||
+      taskId.startsWith('brain_infer_') ||
+      taskId.startsWith('plan_')
+    );
+  }
+
+  async deleteSession(nativeSessionId: string): Promise<boolean> {
+    const id = (nativeSessionId || '').trim();
+    if (!id || id.startsWith('agy_pending_')) return false;
+
+    const agyBin = this.resolveAgyBinary();
+    if (agyBin) {
+      const env = this.buildChildEnv(agyBin);
+      try {
+        await execFileAsync(agyBin, ['conversations', 'clean', '--yes', id], {
+          timeout: 10_000,
+          env,
+        });
+        return true;
+      } catch {
+        // fall through to Connect RPC fallback if configured
+      }
+    }
+
+    if (this.lsAddress) {
+      try {
+        await this.callConnectRpc('DeleteConversation', { conversationId: id });
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
   async runTurn(input: DriverStartTurnInput): Promise<DriverTurnResult> {
     const agyBin = this.resolveAgyBinary();
     if (agyBin) {
@@ -234,7 +271,17 @@ export class AntigravityConversationDriver implements AgentDriver {
       throw new Error('CreateConversation did not return a conversation.id');
     }
 
-    return this.pollConversationAndTranscript(conversationId, input.sessionRefId, input.callbacks);
+    try {
+      return await this.pollConversationAndTranscript(
+        conversationId,
+        input.sessionRefId,
+        input.callbacks,
+      );
+    } finally {
+      if (this.isInternalProbeTask(input.taskId)) {
+        await this.deleteSession(conversationId).catch(() => false);
+      }
+    }
   }
 
   private runTurnViaAgyCli(
@@ -379,9 +426,15 @@ export class AntigravityConversationDriver implements AgentDriver {
         input.callbacks.onStreamChunk('stderr', text);
       });
 
+      const cleanupIfProbe = async (): Promise<void> => {
+        if (this.isInternalProbeTask(input.taskId)) {
+          await this.deleteSession(discoveredSessionId).catch(() => false);
+        }
+      };
+
       child.on('error', (err) => {
         this.runningProcs.delete(input.sessionRefId);
-        reject(err);
+        void cleanupIfProbe().finally(() => reject(err));
       });
 
       child.on('close', (code) => {
@@ -390,27 +443,30 @@ export class AntigravityConversationDriver implements AgentDriver {
         }
         this.runningProcs.delete(input.sessionRefId);
         const wasCancelled = this.cancelledSessions.delete(input.sessionRefId);
-        if (wasCancelled || resultStatus === 'CANCELED' || resultStatus === 'INTERRUPTED') {
-          resolve({
+        const buildResult = (): DriverTurnResult => {
+          if (wasCancelled || resultStatus === 'CANCELED' || resultStatus === 'INTERRUPTED') {
+            return {
+              nativeSessionId: discoveredSessionId,
+              status: 'parked',
+              finalSummaryMd: (finalResultText || streamedText).trim() || 'Antigravity 执行已按指令停止。',
+            };
+          }
+
+          const ok = code === 0 && (resultStatus === '' || resultStatus === 'SUCCESS');
+          const summary = (finalResultText || streamedText).trim();
+          const errDetail = resultErrorText || stderrText.trim() || `Exit code ${code}`;
+
+          return {
             nativeSessionId: discoveredSessionId,
-            status: 'parked',
-            finalSummaryMd: (finalResultText || streamedText).trim() || 'Antigravity 执行已按指令停止。',
-          });
-          return;
-        }
+            status: ok ? 'done' : 'failed',
+            finalSummaryMd: ok
+              ? summary || 'Antigravity 已完成本轮任务。'
+              : `Antigravity 执行失败：${errDetail}`,
+            errorMessage: ok ? null : errDetail,
+          };
+        };
 
-        const ok = code === 0 && (resultStatus === '' || resultStatus === 'SUCCESS');
-        const summary = (finalResultText || streamedText).trim();
-        const errDetail = resultErrorText || stderrText.trim() || `Exit code ${code}`;
-
-        resolve({
-          nativeSessionId: discoveredSessionId,
-          status: ok ? 'done' : 'failed',
-          finalSummaryMd: ok
-            ? summary || 'Antigravity 已完成本轮任务。'
-            : `Antigravity 执行失败：${errDetail}`,
-          errorMessage: ok ? null : errDetail,
-        });
+        void cleanupIfProbe().finally(() => resolve(buildResult()));
       });
     });
   }

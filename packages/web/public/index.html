@@ -12,7 +12,7 @@
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="icon" id="site-favicon-link" href="./favicon.png?v=black" type="image/png">
   <link rel="apple-touch-icon" id="site-apple-icon-link" href="./favicon.png?v=black">
-  <link rel="stylesheet" href="./styles.css?v=48">
+  <link rel="stylesheet" href="./styles.css?v=49">
 </head>
 <body>
   <div class="workspace-shell" id="workspace-shell">
@@ -163,7 +163,27 @@
           <button type="button" class="icon-btn btn-xs" id="btn-cancel-reply-task" aria-label="取消关联任务">✕</button>
         </div>
         <form id="dispatch-form" class="composer-card">
-          <div id="composer-attachments-strip" class="composer-attachments-strip" hidden></div>
+          <div id="composer-attachments-panel" class="composer-attachments-panel" hidden>
+            <div id="composer-attachments-bar" class="composer-attachments-bar" hidden>
+              <div class="composer-att-status-wrap">
+                <span id="composer-attachments-status" class="composer-att-status" role="status" aria-live="polite"></span>
+                <progress
+                  id="composer-attachments-progress"
+                  class="composer-att-progress"
+                  value="0"
+                  max="1"
+                  aria-label="图片分批上传进度"
+                  hidden
+                ></progress>
+              </div>
+              <div class="composer-att-actions">
+                <button type="button" class="composer-att-action-btn" id="btn-retry-failed-att" hidden>重试失败</button>
+                <button type="button" class="composer-att-action-btn is-danger" id="btn-clear-failed-att" hidden>移除失败</button>
+                <button type="button" class="composer-att-action-btn" id="btn-clear-all-att" hidden>清空</button>
+              </div>
+            </div>
+            <div id="composer-attachments-strip" class="composer-attachments-strip"></div>
+          </div>
           <label for="dispatch-input" class="sr-only">发消息或交代任务</label>
           <textarea
             id="dispatch-input"
@@ -791,6 +811,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="./assets/app.js?v=48"></script>
+  <script type="module" src="./assets/app.js?v=49"></script>
 </body>
 </html>

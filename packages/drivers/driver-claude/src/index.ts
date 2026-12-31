@@ -78,6 +78,35 @@ export class ClaudeStreamJsonDriver implements AgentDriver {
     }
   }
 
+  private isInternalProbeTask(taskId: string): boolean {
+    return (
+      taskId.startsWith('bench_') ||
+      taskId.startsWith('brain_infer_') ||
+      taskId.startsWith('plan_')
+    );
+  }
+
+  async deleteSession(nativeSessionId: string): Promise<boolean> {
+    const id = (nativeSessionId || '').trim();
+    if (!id || !/^[a-zA-Z0-9_-]{6,128}$/.test(id)) return false;
+    const projectsRoot = path.join(os.homedir(), '.claude', 'projects');
+    if (!fs.existsSync(projectsRoot)) return false;
+    let deleted = false;
+    try {
+      for (const entry of fs.readdirSync(projectsRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const candidate = path.join(projectsRoot, entry.name, `${id}.jsonl`);
+        if (fs.existsSync(candidate)) {
+          fs.rmSync(candidate, { force: true });
+          deleted = true;
+        }
+      }
+    } catch {
+      return deleted;
+    }
+    return deleted;
+  }
+
   async runTurn(input: DriverStartTurnInput): Promise<DriverTurnResult> {
     await this.ensureHookSocketReady();
     this.activeCallbacks.set(input.sessionRefId, input.callbacks);
@@ -149,23 +178,30 @@ export class ClaudeStreamJsonDriver implements AgentDriver {
         input.callbacks.onStreamChunk('stderr', chunk.toString('utf8'));
       });
 
+      const cleanupIfProbe = async (): Promise<void> => {
+        if (this.isInternalProbeTask(input.taskId)) {
+          await this.deleteSession(discoveredSessionId).catch(() => false);
+        }
+      };
+
       child.on('error', (err) => {
         this.runningProcs.delete(input.sessionRefId);
         this.activeCallbacks.delete(input.sessionRefId);
-        reject(err);
+        void cleanupIfProbe().finally(() => reject(err));
       });
 
       child.on('close', (code) => {
         this.runningProcs.delete(input.sessionRefId);
         this.activeCallbacks.delete(input.sessionRefId);
-        resolve({
+        const result: DriverTurnResult = {
           nativeSessionId: discoveredSessionId,
           status: code === 0 ? 'done' : 'failed',
           finalSummaryMd:
             finalResultText.trim() ||
             (code === 0 ? 'Claude Code 已完成本轮修改。' : `Claude Code 进程退出码 ${code}`),
           errorMessage: code === 0 ? null : `Exit code ${code}`,
-        });
+        };
+        void cleanupIfProbe().finally(() => resolve(result));
       });
 
       const userFrame = JSON.stringify({

@@ -76,6 +76,7 @@ export interface TaskAttachmentPayload {
   mimeType: string;
   fileName: string;
   sizeBytes: number;
+  url?: string;
   dataBase64?: string;
 }
 
