@@ -4652,3 +4652,79 @@ dialog::backdrop {
   border-color: color-mix(in srgb, #d97706 42%, var(--border-color));
   color: #b45309;
 }
+
+.settings-section-divider {
+  border-block-start: 1px solid var(--border-color);
+  margin-block: 0.35rem 0.25rem;
+}
+
+.soul-tags-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.42rem;
+}
+
+.soul-tag-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.38rem;
+  padding: 0.38rem 0.76rem;
+  border-radius: 0.55rem;
+  border: 1px solid var(--border-color);
+  background: var(--bg-elevated);
+  color: var(--text-sub);
+  font-size: 0.83rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.14s, background-color 0.14s, color 0.14s;
+}
+
+.soul-tag-chip:hover {
+  color: var(--text-main);
+  border-color: color-mix(in srgb, var(--text-main) 26%, var(--border-color));
+}
+
+.soul-tag-chip.is-selected {
+  background: var(--bg-card);
+  color: var(--text-main);
+  border-color: var(--text-main);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(20, 20, 19, 0.06);
+}
+
+.soul-tag-chip.is-add-btn {
+  background: transparent;
+  border-style: dashed;
+  color: var(--text-sub);
+}
+
+.soul-tag-chip.is-add-btn.is-selected {
+  border-style: solid;
+  border-color: var(--text-main);
+  background: var(--bg-card);
+  color: var(--text-main);
+}
+
+.btn-primary:disabled {
+  opacity: 0.52;
+  cursor: default;
+}
+
+.favicon-preview-box {
+  inline-size: 64px;
+  block-size: 64px;
+  border-radius: 0.9rem;
+  border: 1px solid var(--border-color);
+  background: var(--bg-card);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.favicon-preview-lg {
+  inline-size: 36px;
+  block-size: 36px;
+  object-fit: contain;
+  border-radius: 0.35rem;
+}

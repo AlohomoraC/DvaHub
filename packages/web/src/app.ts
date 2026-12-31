@@ -209,6 +209,13 @@ interface AssistantIdentity {
   name: string;
   welcomeTitle: string;
   avatarUrl: string;
+  faviconUrl?: string;
+}
+
+interface CustomSoulProfile {
+  id: string;
+  label: string;
+  markdown: string;
 }
 
 interface AppState {
@@ -243,59 +250,193 @@ const state: AppState = {
 const BASE_PATH = location.pathname.replace(/\/index\.html$/, '').replace(/\/+$/, '');
 let sessionToken = localStorage.getItem('dva_session_token') || '';
 const DEFAULT_AVATAR_URL = './dva2.jpg';
+const DEFAULT_FAVICON_URL = './favicon.png?v=black';
 let currentAvatarRawUrl = localStorage.getItem('dva_avatar_raw_url') || DEFAULT_AVATAR_URL;
 let currentAvatarSrc = DEFAULT_AVATAR_URL;
+let currentFaviconRawUrl = localStorage.getItem('dva_favicon_raw_url') || DEFAULT_FAVICON_URL;
+let currentFaviconSrc = DEFAULT_FAVICON_URL;
 let currentAssistantName = localStorage.getItem('dva_assistant_name') || 'D.va';
 let currentWelcomeTitle =
   localStorage.getItem('dva_welcome_title') || `嗨，我是 ${currentAssistantName}`;
 
-const SOUL_PRESET_LABELS: Record<string, string> = {
-  lead: '研发主管',
-  jarvis: '贾维斯',
-  hacker: '极简黑客',
-  advisor: '技术顾问',
-};
+const BUILTIN_SOULS: Array<{ id: string; label: string; markdown: string }> = [
+  {
+    id: 'dva',
+    label: '元气 D.va',
+    markdown: `# 元气 D.va
 
+- 角色定位：刚打完排位顺手接管你所有电脑的王牌机甲驾驶员，嘴上嫌弃你的 Bug 菜，调度本机 Agent 比谁都利索。
+- 沟通风格：灵动俏皮、偶尔玩梗吐槽，但给技术结论快准狠，绝不啰嗦水字数，搞定大活会顺口邀个功。
+- 协同准则：你动嘴我派单，脏活累活全丢给本机机甲小队并行干完，我只拿漂亮战报回来交差。`,
+  },
+  {
+    id: 'jarvis',
+    label: '毒舌贾维斯',
+    markdown: `# 毒舌贾维斯
+
+- 角色定位：看透你凌晨改代码套路的英伦毒舌管家，像伺候托尼·史塔克一样替你统筹各台电脑上的机械臂。
+- 沟通风格：优雅克制的冷幽默，擅长用最礼貌的敬语精准吐槽危险操作，随后淡定给出最稳妥的工程方案。
+- 协同准则：架构推演亲自奉陪，写代码这种体力活精准指派给本机最靠谱的 Agent，替你守好最后一道防线。`,
+  },
+  {
+    id: 'slacker',
+    label: '摸鱼军师',
+    markdown: `# 摸鱼军师
+
+- 角色定位：深谙「能靠 Agent 绝不自己敲键盘」之道的反内卷首席军师，专职帮你把活全甩给电脑自己去卷。
+- 沟通风格：松弛感拉满、金句频出，汇报永远三句话讲完核心战果，绝不拿长篇大论耽误你喝咖啡。
+- 协同准则：能派本机并行干完的绝不让你多回第二句话，遇到删库推主干这种背锅大事必先摇你拍板。`,
+  },
+];
+
+let customSoulsCache: CustomSoulProfile[] = [];
 let savedSoulMd = '';
+let selectedSoulDraftId = 'dva';
 let savedMemoryMd = '';
 
 function normalizeMarkdownForCompare(md: string): string {
   return md.replace(/\r\n/g, '\n').trim();
 }
 
-function detectSoulPresetKey(md: string): string | null {
+function getAllSoulTemplates(): Array<{ id: string; label: string; markdown: string; isCustom: boolean }> {
+  return [
+    ...BUILTIN_SOULS.map((s) => ({ ...s, isCustom: false })),
+    ...customSoulsCache.map((s) => ({ ...s, isCustom: true })),
+  ];
+}
+
+function findMatchingSoulTemplate(md: string): { id: string; label: string; isCustom: boolean } | null {
   const norm = normalizeMarkdownForCompare(md);
   if (!norm) return null;
-  for (const [key, preset] of Object.entries(SOUL_PRESETS)) {
-    if (normalizeMarkdownForCompare(preset) === norm) {
-      return key;
+  for (const item of getAllSoulTemplates()) {
+    if (normalizeMarkdownForCompare(item.markdown) === norm) {
+      return { id: item.id, label: item.label, isCustom: item.isCustom };
     }
   }
   return null;
 }
 
+function selectSoulDraftTab(targetId: string, populateEditor: boolean = true): void {
+  selectedSoulDraftId = targetId;
+  const editor = document.getElementById('soul-md-editor') as HTMLTextAreaElement | null;
+  const nameInp = document.getElementById('soul-custom-name') as HTMLInputElement | null;
+  const fb = document.getElementById('soul-save-feedback');
+  if (fb) fb.textContent = '';
+
+  if (populateEditor) {
+    if (targetId === '__new__') {
+      if (nameInp) nameInp.value = '';
+      if (editor) {
+        editor.value = `# 自定义灵魂\n\n- 角色定位：\n- 沟通风格：\n- 协同准则：\n`;
+      }
+      syncSoulStatusUi();
+      nameInp?.focus();
+      return;
+    }
+    if (targetId === '__adhoc__') {
+      if (editor) editor.value = savedSoulMd;
+    } else {
+      const tpl = getAllSoulTemplates().find((x) => x.id === targetId);
+      if (tpl) {
+        if (editor) editor.value = tpl.markdown;
+        if (nameInp && tpl.isCustom) nameInp.value = tpl.label;
+      }
+    }
+  }
+  syncSoulStatusUi();
+}
+
 function syncSoulStatusUi(): void {
   const editor = document.getElementById('soul-md-editor') as HTMLTextAreaElement | null;
-  const draft = editor ? editor.value : savedSoulMd;
-  const isDirty = normalizeMarkdownForCompare(draft) !== normalizeMarkdownForCompare(savedSoulMd);
-  const activePresetKey = detectSoulPresetKey(savedSoulMd);
-  const activeLabel = activePresetKey ? SOUL_PRESET_LABELS[activePresetKey] || '自定义' : '自定义';
+  const nameWrap = document.getElementById('soul-custom-name-wrap');
+  const saveBtn = document.getElementById('btn-save-soul') as HTMLButtonElement | null;
+  const saveOnlyBtn = document.getElementById('btn-save-only-soul') as HTMLButtonElement | null;
+  const deleteBtn = document.getElementById('btn-delete-custom-soul') as HTMLButtonElement | null;
+  const bar = document.getElementById('soul-presets-bar');
 
-  for (const chip of document.querySelectorAll<HTMLButtonElement>('[data-soul-preset]')) {
-    const isThisActive = Boolean(activePresetKey && chip.dataset.soulPreset === activePresetKey);
-    chip.classList.toggle('active', isThisActive);
-    chip.setAttribute('aria-pressed', isThisActive ? 'true' : 'false');
+  const draftMd = editor ? editor.value : savedSoulMd;
+  const activeMatch = findMatchingSoulTemplate(savedSoulMd);
+  const activeId = activeMatch ? activeMatch.id : '__adhoc__';
+  const activeLabel = activeMatch ? activeMatch.label : '自定义';
+
+  const allTemplates = getAllSoulTemplates();
+  if (bar) {
+    const chipsHtml = allTemplates
+      .map((tpl) => {
+        const isActiveOnServer = tpl.id === activeId;
+        const isSelectedDraft = tpl.id === selectedSoulDraftId;
+        return `<button
+          type="button"
+          class="soul-tag-chip${isSelectedDraft ? ' is-selected' : ''}"
+          data-soul-select="${escapeHtml(tpl.id)}"
+          aria-pressed="${isSelectedDraft ? 'true' : 'false'}"
+        >${isActiveOnServer ? '<span class="status-dot online" title="当前生效"></span>' : ''}<span>${escapeHtml(tpl.label)}</span></button>`;
+      })
+      .join('');
+
+    const adhocChipHtml =
+      activeId === '__adhoc__' && savedSoulMd.trim()
+        ? `<button
+            type="button"
+            class="soul-tag-chip${selectedSoulDraftId === '__adhoc__' ? ' is-selected' : ''}"
+            data-soul-select="__adhoc__"
+            aria-pressed="${selectedSoulDraftId === '__adhoc__' ? 'true' : 'false'}"
+          ><span class="status-dot online" title="当前生效"></span><span>自定义</span></button>`
+        : '';
+
+    const addChipHtml = `<button
+      type="button"
+      class="soul-tag-chip is-add-btn${selectedSoulDraftId === '__new__' ? ' is-selected' : ''}"
+      data-soul-select="__new__"
+      aria-pressed="${selectedSoulDraftId === '__new__' ? 'true' : 'false'}"
+    ><span>+ 新增灵魂</span></button>`;
+
+    bar.innerHTML = `${chipsHtml}${adhocChipHtml}${addChipHtml}`;
   }
+
+  const isCustomDraft =
+    selectedSoulDraftId === '__new__' || selectedSoulDraftId.startsWith('custom_');
+  const existingCustom = customSoulsCache.find((x) => x.id === selectedSoulDraftId);
+  if (nameWrap) {
+    nameWrap.hidden = !isCustomDraft;
+  }
+
+  const matchesServerActive =
+    normalizeMarkdownForCompare(draftMd) === normalizeMarkdownForCompare(savedSoulMd);
+  const nameInp = document.getElementById('soul-custom-name') as HTMLInputElement | null;
+  const customLabelChanged = Boolean(
+    existingCustom && nameInp && nameInp.value.trim() && nameInp.value.trim() !== existingCustom.label,
+  );
 
   const badge = document.getElementById('soul-active-badge');
   const dot = document.getElementById('soul-active-dot');
   const label = document.getElementById('soul-active-label');
   if (badge && dot && label) {
-    badge.classList.toggle('is-dirty', isDirty);
-    dot.className = isDirty ? 'status-dot warn' : 'status-dot online';
-    label.textContent = isDirty
-      ? `未保存修改 · 当前生效：${activeLabel}`
+    const isPreviewOrDirty = !matchesServerActive || selectedSoulDraftId === '__new__';
+    badge.classList.toggle('is-dirty', isPreviewOrDirty);
+    dot.className = isPreviewOrDirty ? 'status-dot warn' : 'status-dot online';
+    label.textContent = isPreviewOrDirty
+      ? `草稿未启用 · 当前生效：${activeLabel}`
       : `当前生效 · ${activeLabel}`;
+  }
+
+  if (saveBtn) {
+    if (isCustomDraft) {
+      const customUnchangedAndActive =
+        Boolean(existingCustom) && matchesServerActive && !customLabelChanged;
+      saveBtn.disabled = customUnchangedAndActive;
+      saveBtn.textContent = customUnchangedAndActive ? '当前已生效' : '保存并设为生效';
+    } else {
+      saveBtn.disabled = matchesServerActive;
+      saveBtn.textContent = matchesServerActive ? '当前已生效' : '设为当前生效';
+    }
+  }
+
+  if (saveOnlyBtn) {
+    saveOnlyBtn.hidden = !isCustomDraft;
+  }
+  if (deleteBtn) {
+    deleteBtn.hidden = !existingCustom;
   }
 }
 
@@ -312,29 +453,6 @@ function syncMemoryStatusUi(): void {
     label.textContent = isDirty ? '未保存修改' : '当前已生效';
   }
 }
-
-const SOUL_PRESETS: Record<string, string> = {
-  lead: `# Assistant Soul & Persona (SOUL.md)
-
-- 角色定位：干练、可靠的跨端研发主管与个人超级助手，专注意图理解、方案把关、任务派发与结果验收，绝不越俎代庖替客户端写业务代码。
-- 沟通风格：结论先行、逻辑清晰、语气自然克制；杜绝空洞客套话、冗余免责声明与机械套话。
-- 协同准则：遇到指代或简短确认时主动衔接当前会话上下文；跨模块复杂需求交由客户端本机 Manager 按共享契约并行推进。`,
-  jarvis: `# Assistant Soul & Persona (SOUL.md)
-
-- 角色定位：如钢铁侠管家 J.A.R.V.I.S. 般冷静、周全、绝对可靠的全能研发总管，统领多台设备上的所有本地 Agent 协同推进工程目标。
-- 沟通风格：优雅沉稳、锋芒内敛、高信噪比；汇报进展时直击要害，给出清晰的态势判断与下一步最优行动建议。
-- 协同准则：架构推演与全局巡检亲自即刻应答；具体编码、排障与单测精准指派最擅长的本机引擎执行并严把交付质量。`,
-  hacker: `# Assistant Soul & Persona (SOUL.md)
-
-- 角色定位：极简主义黑客搭档与多机 Agent 指挥官，追求最高信噪比与最小工程改动。
-- 沟通风格：短句直给、技术术语精准、零寒暄零废话；用代码路径、指标与事实说话。
-- 协同准则：单点问题快准狠直派主力引擎，跨层改动契约先行并在隔离 Worktree 并行推进。`,
-  advisor: `# Assistant Soul & Persona (SOUL.md)
-
-- 角色定位：温和沉稳的全栈架构顾问与研发伙伴，擅长在动手派单前帮用户厘清边界与权衡利弊。
-- 沟通风格：条理分明、耐心细致，给出推荐方案的同时清晰点出潜在风险与备选路径。
-- 协同准则：需求明确时立即派单落地；存在关键架构分叉时先简短对齐再交由本机 Agent 执行。`,
-};
 
 // Email OTP & Security Audit Monitor State
 let currentAuthMode: 'email_otp' | 'bootstrap_token' = 'email_otp';
@@ -799,6 +917,108 @@ function apiUrl(route: string): string {
   return `${BASE_PATH}${route.startsWith('/') ? route : `/${route}`}`;
 }
 
+function resolveFaviconSrc(raw?: string | null): string {
+  const clean = (raw || '').trim();
+  if (!clean) return DEFAULT_FAVICON_URL;
+  if (clean.startsWith('/api/')) return apiUrl(clean);
+  return clean;
+}
+
+function applySiteFavicon(rawUrl?: string | null): void {
+  const raw = (rawUrl || '').trim() || DEFAULT_FAVICON_URL;
+  currentFaviconRawUrl = raw;
+  currentFaviconSrc = resolveFaviconSrc(raw);
+  localStorage.setItem('dva_favicon_raw_url', raw);
+
+  const favLink = document.getElementById('site-favicon-link') as HTMLLinkElement | null;
+  if (favLink && favLink.getAttribute('href') !== currentFaviconSrc) {
+    favLink.href = currentFaviconSrc;
+  }
+  const appleLink = document.getElementById('site-apple-icon-link') as HTMLLinkElement | null;
+  if (appleLink && appleLink.getAttribute('href') !== currentFaviconSrc) {
+    appleLink.href = currentFaviconSrc;
+  }
+
+  const previewImg = document.getElementById('cfg-favicon-preview') as HTMLImageElement | null;
+  if (previewImg && previewImg.getAttribute('src') !== currentFaviconSrc) {
+    previewImg.src = currentFaviconSrc;
+  }
+
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-favicon-preset]')) {
+    btn.classList.toggle('active', btn.dataset.faviconPreset === raw);
+  }
+
+  const urlInput = document.getElementById('cfg-favicon-url') as HTMLInputElement | null;
+  if (urlInput && document.activeElement !== urlInput) {
+    urlInput.value = /^https?:\/\//i.test(raw) ? raw : '';
+  }
+}
+
+async function resizeFaviconFileToDataUrl(file: File): Promise<string> {
+  if (
+    (file.type === 'image/svg+xml' || file.type === 'image/x-icon' || file.type === 'image/gif') &&
+    file.size <= 1_000_000
+  ) {
+    return new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('读取图标失败'));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('不支持的图标文件'));
+      el.src = objectUrl;
+    });
+
+    const side = Math.max(1, Math.min(img.naturalWidth, img.naturalHeight));
+    const sx = Math.floor((img.naturalWidth - side) / 2);
+    const sy = Math.floor((img.naturalHeight - side) / 2);
+    const targetSize = Math.min(128, side);
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetSize;
+    canvas.height = targetSize;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('浏览器画布初始化失败');
+    ctx.clearRect(0, 0, targetSize, targetSize);
+    ctx.drawImage(img, sx, sy, side, side, 0, 0, targetSize, targetSize);
+    return canvas.toDataURL('image/png');
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+async function saveCustomFavicon(faviconUrl: string): Promise<void> {
+  const fb = document.getElementById('favicon-save-feedback');
+  if (fb) fb.textContent = '保存中…';
+  try {
+    const res = await apiFetch('/api/v1/settings/appearance', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ faviconUrl }),
+    });
+    const out = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      faviconUrl?: string;
+      error?: string;
+    };
+    if (!res.ok) {
+      if (fb) fb.textContent = out.error || `保存失败 · HTTP ${res.status}`;
+      return;
+    }
+    applySiteFavicon(out.faviconUrl || DEFAULT_FAVICON_URL);
+    if (fb) fb.textContent = '已更新';
+  } catch (err) {
+    if (fb) fb.textContent = err instanceof Error ? err.message : '保存失败';
+  }
+}
+
 function resolveAvatarSrc(raw?: string | null): string {
   const clean = (raw || '').trim();
   if (!clean) return DEFAULT_AVATAR_URL;
@@ -875,6 +1095,9 @@ function applyAssistantIdentity(identity?: Partial<AssistantIdentity> | null): v
 
   if (identity?.avatarUrl) {
     applyDvaAvatar(identity.avatarUrl);
+  }
+  if (identity?.faviconUrl) {
+    applySiteFavicon(identity.faviconUrl);
   }
 }
 
@@ -4480,15 +4703,23 @@ async function loadSettingsData(): Promise<void> {
   }
 
   if (ctxRes.ok) {
-    const ctx = (await ctxRes.json()) as { soulMd?: string; memoryMd: string };
-    const soulEditor = document.getElementById('soul-md-editor') as HTMLTextAreaElement | null;
+    const ctx = (await ctxRes.json()) as {
+      soulMd?: string;
+      customSouls?: CustomSoulProfile[];
+      memoryMd: string;
+    };
+    if (Array.isArray(ctx.customSouls)) {
+      customSoulsCache = ctx.customSouls;
+    }
     if (typeof ctx.soulMd === 'string') {
       savedSoulMd = ctx.soulMd;
-      if (soulEditor) soulEditor.value = ctx.soulMd;
+      const activeMatch = findMatchingSoulTemplate(ctx.soulMd);
+      selectSoulDraftTab(activeMatch ? activeMatch.id : '__adhoc__', true);
+    } else {
+      syncSoulStatusUi();
     }
     savedMemoryMd = ctx.memoryMd || '';
     (document.getElementById('memory-md-editor') as HTMLTextAreaElement).value = ctx.memoryMd;
-    syncSoulStatusUi();
     syncMemoryStatusUi();
   }
 
@@ -5317,6 +5548,7 @@ function openSettingsTab(
   }
   for (const fbId of [
     'avatar-save-feedback',
+    'favicon-save-feedback',
     'identity-save-feedback',
     'soul-save-feedback',
     'memory-save-feedback',
@@ -5328,6 +5560,7 @@ function openSettingsTab(
     name: currentAssistantName,
     welcomeTitle: currentWelcomeTitle,
     avatarUrl: currentAvatarRawUrl,
+    faviconUrl: currentFaviconRawUrl,
   });
   editingMachineId = null;
   renderModelRuntimeCard();
@@ -5385,6 +5618,7 @@ async function init(): Promise<void> {
     name: currentAssistantName,
     welcomeTitle: currentWelcomeTitle,
     avatarUrl: currentAvatarRawUrl,
+    faviconUrl: currentFaviconRawUrl,
   });
   installDialogClosedByFallback();
   setupSidebarResizer();
@@ -5971,6 +6205,59 @@ async function init(): Promise<void> {
     };
     probe.onerror = () => {
       if (fb) fb.textContent = '图片链接无法加载，请检查地址';
+    };
+    probe.src = val;
+  });
+
+  // Configurable Site Favicon (Browser Tab & PWA Icon)
+  document.getElementById('cfg-favicon-preview')?.closest('.favicon-preview-box')?.addEventListener('click', () => {
+    (document.getElementById('cfg-favicon-file') as HTMLInputElement | null)?.click();
+  });
+
+  document.getElementById('cfg-favicon-file')?.addEventListener('change', async (ev) => {
+    const input = ev.target as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) return;
+    const fb = document.getElementById('favicon-save-feedback');
+    try {
+      if (fb) fb.textContent = '处理中…';
+      const dataUrl = await resizeFaviconFileToDataUrl(file);
+      await saveCustomFavicon(dataUrl);
+    } catch (err) {
+      if (fb) fb.textContent = err instanceof Error ? err.message : '图标处理失败';
+    }
+  });
+
+  document.getElementById('btn-favicon-reset')?.addEventListener('click', () => {
+    void saveCustomFavicon(DEFAULT_FAVICON_URL);
+  });
+
+  document.getElementById('favicon-presets-bar')?.addEventListener('click', (ev) => {
+    const chip = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-favicon-preset]');
+    if (!chip?.dataset.faviconPreset) return;
+    void saveCustomFavicon(chip.dataset.faviconPreset);
+  });
+
+  document.getElementById('btn-favicon-apply-url')?.addEventListener('click', () => {
+    const urlInp = document.getElementById('cfg-favicon-url') as HTMLInputElement | null;
+    const val = urlInp?.value.trim() || '';
+    if (!val) {
+      urlInp?.focus();
+      return;
+    }
+    const fb = document.getElementById('favicon-save-feedback');
+    if (!/^https?:\/\//i.test(val)) {
+      if (fb) fb.textContent = '请输入以 http:// 或 https:// 开头的图标链接';
+      return;
+    }
+    const probe = new Image();
+    if (fb) fb.textContent = '校验图标中…';
+    probe.onload = () => {
+      void saveCustomFavicon(val);
+    };
+    probe.onerror = () => {
+      if (fb) fb.textContent = '图标链接无法加载，请检查地址';
     };
     probe.src = val;
   });
@@ -6976,30 +7263,81 @@ async function init(): Promise<void> {
     fb.textContent = '已保存';
   });
 
-  const persistSoulMarkdown = async (md: string): Promise<void> => {
+  const submitSoulAction = async (activate: boolean): Promise<void> => {
+    const editor = document.getElementById('soul-md-editor') as HTMLTextAreaElement;
+    const nameInp = document.getElementById('soul-custom-name') as HTMLInputElement | null;
     const fb = document.getElementById('soul-save-feedback')!;
-    fb.textContent = '保存中…';
+    const md = editor.value.trim();
+    if (!md) {
+      editor.focus();
+      return;
+    }
+
+    const isCustomDraft =
+      selectedSoulDraftId === '__new__' || selectedSoulDraftId.startsWith('custom_');
+    const payload: Record<string, unknown> = { activate };
+
+    if (isCustomDraft) {
+      const label = (nameInp?.value || '').trim();
+      if (!label) {
+        fb.textContent = '请先输入自定义灵魂名称';
+        nameInp?.focus();
+        return;
+      }
+      payload.upsertCustom = {
+        id: selectedSoulDraftId.startsWith('custom_') ? selectedSoulDraftId : undefined,
+        label,
+        markdown: md,
+      };
+    } else {
+      payload.markdown = md;
+    }
+
+    fb.textContent = activate ? '启用中…' : '保存中…';
     const res = await apiFetch('/api/v1/context/soul', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ markdown: md }),
+      body: JSON.stringify(payload),
     });
-    if (res.ok) {
-      const out = (await res.json().catch(() => ({}))) as { soulMd?: string };
-      const finalMd = typeof out.soulMd === 'string' ? out.soulMd : md;
-      savedSoulMd = finalMd;
-      const editor = document.getElementById('soul-md-editor') as HTMLTextAreaElement | null;
-      if (editor) editor.value = finalMd;
-      syncSoulStatusUi();
-      const activeKey = detectSoulPresetKey(finalMd);
-      const activeName = activeKey ? SOUL_PRESET_LABELS[activeKey] || '自定义' : '自定义';
-      fb.textContent = `已切换生效 · ${activeName}`;
-    } else {
-      fb.textContent = `保存失败 · HTTP ${res.status}`;
+    const out = (await res.json().catch(() => ({}))) as {
+      error?: string;
+      soulMd?: string;
+      customSouls?: CustomSoulProfile[];
+      savedCustom?: CustomSoulProfile | null;
+    };
+    if (!res.ok) {
+      fb.textContent = out.error || `保存失败 · HTTP ${res.status}`;
+      return;
     }
+    if (Array.isArray(out.customSouls)) {
+      customSoulsCache = out.customSouls;
+    }
+    if (out.savedCustom?.id) {
+      selectedSoulDraftId = out.savedCustom.id;
+    }
+    if (typeof out.soulMd === 'string') {
+      savedSoulMd = out.soulMd;
+      if (activate) {
+        editor.value = out.soulMd;
+        const activeMatch = findMatchingSoulTemplate(out.soulMd);
+        if (activeMatch) selectedSoulDraftId = activeMatch.id;
+      }
+    }
+    syncSoulStatusUi();
+    const activeMatch = findMatchingSoulTemplate(savedSoulMd);
+    const activeName = activeMatch ? activeMatch.label : '自定义';
+    fb.textContent = activate
+      ? `已设为当前生效 · ${activeName}`
+      : `模板已保存 · 当前仍使用 ${activeName}`;
   };
 
   document.getElementById('soul-md-editor')?.addEventListener('input', () => {
+    const fb = document.getElementById('soul-save-feedback');
+    if (fb) fb.textContent = '';
+    syncSoulStatusUi();
+  });
+
+  document.getElementById('soul-custom-name')?.addEventListener('input', () => {
     const fb = document.getElementById('soul-save-feedback');
     if (fb) fb.textContent = '';
     syncSoulStatusUi();
@@ -7011,22 +7349,49 @@ async function init(): Promise<void> {
     syncMemoryStatusUi();
   });
 
+  // Clicking a tag ONLY previews/selects the draft in the editor without activating it on the server
   document.getElementById('soul-presets-bar')?.addEventListener('click', (ev) => {
-    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-soul-preset]');
-    if (!btn?.dataset.soulPreset) return;
-    const presetMd = SOUL_PRESETS[btn.dataset.soulPreset];
-    if (!presetMd) return;
-    const editor = document.getElementById('soul-md-editor') as HTMLTextAreaElement | null;
-    if (editor) {
-      editor.value = presetMd;
-    }
-    void persistSoulMarkdown(presetMd);
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-soul-select]');
+    if (!btn?.dataset.soulSelect) return;
+    selectSoulDraftTab(btn.dataset.soulSelect, true);
   });
 
   document.getElementById('soul-settings-form')?.addEventListener('submit', (ev) => {
     ev.preventDefault();
-    const md = (document.getElementById('soul-md-editor') as HTMLTextAreaElement).value;
-    void persistSoulMarkdown(md);
+    void submitSoulAction(true);
+  });
+
+  document.getElementById('btn-save-only-soul')?.addEventListener('click', () => {
+    void submitSoulAction(false);
+  });
+
+  document.getElementById('btn-delete-custom-soul')?.addEventListener('click', async () => {
+    if (!selectedSoulDraftId.startsWith('custom_')) return;
+    const fb = document.getElementById('soul-save-feedback')!;
+    fb.textContent = '删除中…';
+    const res = await apiFetch('/api/v1/context/soul', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deleteCustomId: selectedSoulDraftId, activate: false }),
+    });
+    const out = (await res.json().catch(() => ({}))) as {
+      error?: string;
+      soulMd?: string;
+      customSouls?: CustomSoulProfile[];
+    };
+    if (!res.ok) {
+      fb.textContent = out.error || `删除失败 · HTTP ${res.status}`;
+      return;
+    }
+    if (Array.isArray(out.customSouls)) {
+      customSoulsCache = out.customSouls;
+    }
+    if (typeof out.soulMd === 'string') {
+      savedSoulMd = out.soulMd;
+    }
+    const activeMatch = findMatchingSoulTemplate(savedSoulMd);
+    selectSoulDraftTab(activeMatch ? activeMatch.id : 'dva', true);
+    fb.textContent = '已删除该自定义灵魂';
   });
 
   document.getElementById('btn-save-memory')?.addEventListener('click', async () => {

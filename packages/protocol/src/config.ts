@@ -26,6 +26,7 @@ export interface AssistantIdentityConfig {
   name: string;
   welcome_title?: string;
   avatar_url?: string;
+  favicon_url?: string;
 }
 
 export interface HubFeaturesConfig {
@@ -161,6 +162,8 @@ export function createDefaultHubConfig(): HubConfig {
       name: defaultName,
       welcome_title: (process.env.DVA_WELCOME_TITLE || `嗨，我是 ${defaultName}`).trim(),
       avatar_url: (process.env.DVA_AVATAR_URL || './dva2.jpg').trim() || './dva2.jpg',
+      favicon_url:
+        (process.env.DVA_FAVICON_URL || './favicon.png?v=black').trim() || './favicon.png?v=black',
     },
     server: {
       listen: '0.0.0.0:18800',

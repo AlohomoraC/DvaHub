@@ -33,16 +33,17 @@ assistant:
   name: "Jarvis"
   welcome_title: "随时待命，今天推进哪块架构？"
   avatar_url: "./dva2.jpg"
+  favicon_url: "./favicon.png?v=black"
 ```
 
 对应 REST 接口：
-- `GET /api/v1/settings/appearance`：读取当前 `{ name, welcomeTitle, avatarUrl, isCustomAvatar }`
-- `PUT /api/v1/settings/appearance`：独立或组合更新 `{ name?, welcomeTitle?, avatarUrl? }`（修改名称或欢迎语不会重置已上传的自定义头像）
+- `GET /api/v1/settings/appearance`：读取当前 `{ name, welcomeTitle, avatarUrl, faviconUrl, isCustomAvatar, isCustomFavicon }`
+- `PUT /api/v1/settings/appearance`：独立或组合更新 `{ name?, welcomeTitle?, avatarUrl?, faviconUrl? }`（单独修改其中任意一项不会重置其他已存外观配置）
 
 ### 2.2 灵魂与人设文件（`~/.dva/context/SOUL.md`）
 `SOUL.md` 定义云端主管的**性格基调、汇报颗粒度、沟通口吻与处事边界**。每次大脑进行意图路由、方案问答或多 Agent DAG 拆解时，均会与助手名称一起动态注入顶层 System Prompt，并自动建立 SQLite `FTS5` 全文索引。
 
-- **可视化编辑与一键预设**：进入 Web **「设置 → 记忆 → 灵魂设定」**，内置 `研发主管`、`贾维斯`、`极简黑客`、`技术顾问` 四套预设模板，也可自由编写任意人设（例如二次元搭档、严苛架构师、英文技术总监等）。
+- **草稿预览、一键新增与显式启用**：进入 Web **「设置 → 记忆 → 灵魂设定」**，内置 `元气 D.va`、`毒舌贾维斯`、`摸鱼军师` 三套趣味预设模板，同时支持点击 **`+ 新增灵魂`** 保存与管理你自己的多套自定义灵魂模板（点击标签仅预览草稿，点击「设为当前生效」才真正切换上线）。
 - **API 读写**：`GET /api/v1/context/soul` 与 `PUT /api/v1/context/soul`（`{ "markdown": "..." }`）。
 
 ### 2.3 三层 File-First 记忆体系

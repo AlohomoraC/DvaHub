@@ -75,8 +75,8 @@ All settings can be configured via `.env`, YAML files, or live in the Web **Sett
 
 | Area | Supported Options | Where to Configure |
 | :--- | :--- | :--- |
-| **Assistant Identity** | Custom assistant `name` (default `D.va`), `welcome_title`, and custom `avatar_url` / uploaded image | `.env` (`DVA_ASSISTANT_NAME`), `hub.config.yaml` (`assistant`), or **Settings → Appearance** |
-| **Soul & Memory** | Persona & tone in `~/.dva/context/SOUL.md` (presets: *Lead*, *Jarvis*, *Hacker*, *Advisor*); startup rules & aliases in `MEMORY.md` (or send `记住：...` in chat) | `~/.dva/context/`, or **Settings → Memory** |
+| **Assistant Identity** | Custom assistant `name` (default `D.va`), `welcome_title`, chat `avatar_url`, and browser `favicon_url` | `.env` (`DVA_ASSISTANT_NAME`), `hub.config.yaml` (`assistant`), or **Settings → Appearance** |
+| **Soul & Memory** | Startup rules & aliases in `MEMORY.md` (or send `记住：...` in chat); persona in `SOUL.md` (3 witty presets + custom user-added souls) | `~/.dva/context/`, or **Settings → Memory** |
 | **Supervisor Models** | `deepseek`, `openai-compatible` endpoints, `doubao` (Ark), or host-authenticated `codex` (OpenAI GPT) & `gemini` (`agy`) runtimes with live quota display | `.env`, `hub.config.yaml` (`models`), or **Settings → Models** |
 | **Client Governance** | `display_name`, `auto_discover_roots`, local `manager_agent` (`auto` / `codex` / `claude` / `antigravity` / `workbuddy`), `data_compliance`, and `compliance_lock` | `~/.dva/node.config.yaml`, or **Settings → Clients** |
 | **Local Drivers** | Built-in `codex`, `claude`, `antigravity`, `dsh`, direct API fallback (`RescueHook`), plus external agents over `~/.dva/runtime.sock` | `~/.dva/node.config.yaml` (`drivers`) |

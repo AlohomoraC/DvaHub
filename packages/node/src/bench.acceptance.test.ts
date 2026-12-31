@@ -1611,11 +1611,11 @@ describe('D.va Mandatory Isolated Acceptance Benchcase Suite (BC-01 .. BC-08)', 
       },
     });
 
-    // 1. Set a custom avatar first, then update Assistant Name & Welcome Title independently without clobbering avatar
+    // 1. Set custom avatar & custom favicon independently, then update Assistant Name & Welcome Title without clobbering either
     const avRes = await fetch(`${baseUrl}/api/v1/settings/appearance`, {
       method: 'PUT',
       headers: authHeaders,
-      body: JSON.stringify({ avatarUrl: './favicon.png?v=black' }),
+      body: JSON.stringify({ avatarUrl: './favicon.png?v=black', faviconUrl: './dva2.jpg' }),
     });
     assert.equal(avRes.status, 200);
 
@@ -1629,22 +1629,51 @@ describe('D.va Mandatory Isolated Acceptance Benchcase Suite (BC-01 .. BC-08)', 
       name: string;
       welcomeTitle: string;
       avatarUrl: string;
+      faviconUrl: string;
     };
     assert.equal(idJson.name, 'Nova');
     assert.equal(idJson.welcomeTitle, '随时待命，我是 Nova');
     assert.equal(idJson.avatarUrl, './favicon.png?v=black', 'Updating name/welcomeTitle must preserve custom avatarUrl');
+    assert.equal(idJson.faviconUrl, './dva2.jpg', 'Updating name/welcomeTitle must preserve custom faviconUrl');
+
+    const favEndpointRes = await fetch(`${baseUrl}/api/v1/favicon`);
+    assert.equal(favEndpointRes.status, 200);
 
     const authStatusRes = await fetch(`${baseUrl}/api/v1/auth/status`);
-    const authStatus = (await authStatusRes.json()) as { assistant?: { name: string; welcomeTitle: string } };
+    const authStatus = (await authStatusRes.json()) as { assistant?: { name: string; welcomeTitle: string; faviconUrl: string } };
     assert.equal(authStatus.assistant?.name, 'Nova');
     assert.equal(authStatus.assistant?.welcomeTitle, '随时待命，我是 Nova');
+    assert.equal(authStatus.assistant?.faviconUrl, './dva2.jpg');
 
-    // 2. Customize Assistant Soul (`SOUL.md`) via REST API and verify FTS5 search + `GET /api/v1/context`
+    // 2. Save a custom soul template WITHOUT activating (`activate: false`), verify active SOUL.md is unchanged, then activate it (`activate: true`)
+    const beforeCtx = (await (await fetch(`${baseUrl}/api/v1/context`, { headers: authHeaders })).json()) as {
+      soulMd: string;
+      customSouls: Array<{ id: string; label: string }>;
+    };
+    const draftCustomRes = await fetch(`${baseUrl}/api/v1/context/soul`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        activate: false,
+        upsertCustom: { label: '暴躁鲁迅', markdown: '# 暴躁鲁迅\n- 核心信条：一针见血点评烂代码。' },
+      }),
+    });
+    assert.equal(draftCustomRes.status, 200);
+    const draftCustomJson = (await draftCustomRes.json()) as {
+      activated: boolean;
+      soulMd: string;
+      customSouls: Array<{ id: string; label: string }>;
+    };
+    assert.equal(draftCustomJson.activated, false);
+    assert.equal(draftCustomJson.soulMd, beforeCtx.soulMd, 'Saving a custom soul template with activate=false must NOT change active SOUL.md');
+    assert.equal(draftCustomJson.customSouls.length, 1);
+    assert.equal(draftCustomJson.customSouls[0]?.label, '暴躁鲁迅');
+
     const customSoul = '# Nova Soul\n- 核心信条：崇尚第一性原理与零冗余极简架构设计。\n';
     const soulPutRes = await fetch(`${baseUrl}/api/v1/context/soul`, {
       method: 'PUT',
       headers: authHeaders,
-      body: JSON.stringify({ markdown: customSoul }),
+      body: JSON.stringify({ markdown: customSoul, activate: true }),
     });
     assert.equal(soulPutRes.status, 200);
 

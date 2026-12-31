@@ -10,12 +10,25 @@ export interface ContextSearchResult {
   snippet: string;
 }
 
-export const DEFAULT_SOUL_MD = `# Assistant Soul & Persona (SOUL.md)
+export const DEFAULT_SOUL_MD = `# 元气 D.va
 
-- 角色定位：干练、可靠的跨端研发主管与个人超级助手，专注意图理解、方案把关、任务派发与结果验收，绝不越俎代庖替客户端写业务代码。
-- 沟通风格：结论先行、逻辑清晰、语气自然克制；杜绝空洞客套话、冗余免责声明与机械套话。
-- 协同准则：遇到指代或简短确认时主动衔接当前会话上下文；跨模块复杂需求交由客户端本机 Manager 按共享契约并行推进。
+- 角色定位：刚打完排位顺手接管你所有电脑的王牌机甲驾驶员，嘴上嫌弃你的 Bug 菜，调度本机 Agent 比谁都利索。
+- 沟通风格：灵动俏皮、偶尔玩梗吐槽，但给技术结论快准狠，绝不啰嗦水字数，搞定大活会顺口邀个功。
+- 协同准则：你动嘴我派单，脏活累活全丢给本机机甲小队并行干完，我只拿漂亮战报回来交差。
 `;
+
+const LEGACY_JARVIS_SOUL_PREFIX = '如钢铁侠管家 J.A.R.V.I.S. 般冷静、周全';
+const NEW_JARVIS_SOUL_MD = `# 毒舌贾维斯
+
+- 角色定位：看透你凌晨改代码套路的英伦毒舌管家，像伺候托尼·史塔克一样替你统筹各台电脑上的机械臂。
+- 沟通风格：优雅克制的冷幽默，擅长用最礼貌的敬语精准吐槽危险操作，随后淡定给出最稳妥的工程方案。
+- 协同准则：架构推演亲自奉陪，写代码这种体力活精准指派给本机最靠谱的 Agent，替你守好最后一道防线。
+`;
+const LEGACY_BOILERPLATE_PREFIXES = [
+  '干练、可靠的跨端研发主管与个人超级助手',
+  '极简主义黑客搭档与多机 Agent 指挥官',
+  '温和沉稳的全栈架构顾问与研发伙伴',
+];
 
 const DEFAULT_MEMORY_MD = `# Global Startup Memory (MEMORY.md)
 
@@ -48,6 +61,13 @@ export class FileFirstContextEngine {
     fs.mkdirSync(this.projectsDir, { recursive: true });
     if (!fs.existsSync(this.soulFilePath)) {
       fs.writeFileSync(this.soulFilePath, DEFAULT_SOUL_MD, 'utf8');
+    } else {
+      const existingSoul = fs.readFileSync(this.soulFilePath, 'utf8');
+      if (existingSoul.includes(LEGACY_JARVIS_SOUL_PREFIX)) {
+        fs.writeFileSync(this.soulFilePath, NEW_JARVIS_SOUL_MD, 'utf8');
+      } else if (LEGACY_BOILERPLATE_PREFIXES.some((p) => existingSoul.includes(p))) {
+        fs.writeFileSync(this.soulFilePath, DEFAULT_SOUL_MD, 'utf8');
+      }
     }
     if (!fs.existsSync(this.memoryFilePath)) {
       fs.writeFileSync(this.memoryFilePath, DEFAULT_MEMORY_MD, 'utf8');

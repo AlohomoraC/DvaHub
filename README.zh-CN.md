@@ -75,8 +75,8 @@ npm run node-agent -- start
 
 | 配置维度 | 支持的配置项 | 配置入口 |
 | :--- | :--- | :--- |
-| **助手身份与外观** | 助手显示名称（默认 `D.va`）、首页欢迎语、自定义聊天头像（上传图片 / 预设 / 外部链接） | `.env` (`DVA_ASSISTANT_NAME`)、`hub.config.yaml` (`assistant`) 或 **设置 → 外观** |
-| **灵魂设定与记忆** | `~/.dva/context/SOUL.md` 角色性格设定（内置 `研发主管` / `贾维斯` / `极简黑客` / `技术顾问` 预设）；`MEMORY.md` 全局偏好与设备别名（支持聊天发送 `记住：...`） | `~/.dva/context/` 或 **设置 → 记忆** |
+| **助手身份与外观** | 助手显示名称（默认 `D.va`）、首页欢迎语、自定义聊天头像与站点图标（上传图片 / 预设 / 外部链接） | `.env` (`DVA_ASSISTANT_NAME`)、`hub.config.yaml` (`assistant`) 或 **设置 → 外观** |
+| **全局记忆与灵魂** | `MEMORY.md` 全局偏好与设备别名（支持聊天发送 `记住：...`）；`SOUL.md` 灵魂设定（内置 `元气 D.va` / `毒舌贾维斯` / `摸鱼军师` 预设，支持用户新增自定义灵魂） | `~/.dva/context/` 或 **设置 → 记忆** |
 | **主管大脑模型** | `deepseek`、任意 `openai-compatible` 接口、`doubao`（火山方舟），或宿主机已登录的 `codex`（OpenAI GPT）与 `gemini`（`agy`）运行时及实时额度显示 | `.env`、`hub.config.yaml` (`models`) 或 **设置 → 模型** |
 | **客户端治理策略** | 设备重命名、仓库自动发现目录 `auto_discover_roots`、本机协同 `manager_agent`（`auto` / 指定引擎）、`data_compliance` 数据合规开关与本机 `compliance_lock` 硬锁 | `~/.dva/node.config.yaml` 或 **设置 → 客户端** |
 | **本地 Agent 驱动** | 内置 `codex`、`claude`、`antigravity`、`dsh`、网络异常直连救急 `RescueHook`、命令审批白名单 `hitl_policy`，及 `~/.dva/runtime.sock` 外部进程接入 | `~/.dva/node.config.yaml` (`drivers` / `projects`) |

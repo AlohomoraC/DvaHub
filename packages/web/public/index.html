@@ -10,9 +10,9 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>D.va</title>
   <link rel="manifest" href="./manifest.webmanifest">
-  <link rel="icon" href="./favicon.png?v=black" type="image/png">
-  <link rel="apple-touch-icon" href="./favicon.png?v=black">
-  <link rel="stylesheet" href="./styles.css?v=44">
+  <link rel="icon" id="site-favicon-link" href="./favicon.png?v=black" type="image/png">
+  <link rel="apple-touch-icon" id="site-apple-icon-link" href="./favicon.png?v=black">
+  <link rel="stylesheet" href="./styles.css?v=45">
 </head>
 <body>
   <div class="workspace-shell" id="workspace-shell">
@@ -397,39 +397,9 @@
           <div id="machines-list" class="stack-list"></div>
         </section>
 
-        <!-- Memory & Soul -->
+        <!-- Memory (Top) & Soul (Bottom) -->
         <section id="stab-memory" class="stack-list" hidden>
-          <div class="row-between">
-            <div class="nodes-head-group">
-              <h2 class="pane-title">灵魂设定</h2>
-              <span class="active-version-pill" id="soul-active-badge">
-                <span class="status-dot online" id="soul-active-dot"></span>
-                <span id="soul-active-label">当前生效 · 研发主管</span>
-              </span>
-            </div>
-            <div class="preset-bar" id="soul-presets-bar" aria-label="灵魂预设">
-              <button type="button" class="chip-btn" data-soul-preset="lead" aria-pressed="false">研发主管</button>
-              <button type="button" class="chip-btn" data-soul-preset="jarvis" aria-pressed="false">贾维斯</button>
-              <button type="button" class="chip-btn" data-soul-preset="hacker" aria-pressed="false">极简黑客</button>
-              <button type="button" class="chip-btn" data-soul-preset="advisor" aria-pressed="false">技术顾问</button>
-            </div>
-          </div>
-          <form id="soul-settings-form" class="stack-list">
-            <label for="soul-md-editor" class="sr-only">灵魂设定</label>
-            <textarea
-              id="soul-md-editor"
-              name="soul_md"
-              rows="6"
-              class="code-textarea auto-fit-textarea"
-              placeholder="定义助手的角色定位、沟通语气与调度原则…"
-            ></textarea>
-            <div class="row-actions">
-              <button type="submit" class="btn-primary" id="btn-save-soul">保存灵魂</button>
-              <span id="soul-save-feedback" class="muted-text" role="status" aria-live="polite"></span>
-            </div>
-          </form>
-
-          <div class="nodes-head-group" style="margin-block-start:0.45rem">
+          <div class="nodes-head-group">
             <h2 class="pane-title">全局记忆</h2>
             <span class="active-version-pill" id="memory-active-badge">
               <span class="status-dot online" id="memory-active-dot"></span>
@@ -440,14 +410,52 @@
           <textarea
             id="memory-md-editor"
             name="memory_md"
-            rows="8"
+            rows="7"
             class="code-textarea auto-fit-textarea"
-            placeholder="记录项目简称或开发习惯…"
+            placeholder="记录项目简称、设备映射或开发习惯…"
           ></textarea>
           <div class="row-actions">
             <button type="button" class="btn-primary" id="btn-save-memory">保存记忆</button>
             <span id="memory-save-feedback" class="muted-text" role="status" aria-live="polite"></span>
           </div>
+
+          <div class="settings-section-divider"></div>
+
+          <div class="nodes-head-group">
+            <h2 class="pane-title">灵魂设定</h2>
+            <span class="active-version-pill" id="soul-active-badge">
+              <span class="status-dot online" id="soul-active-dot"></span>
+              <span id="soul-active-label">当前生效 · 元气 D.va</span>
+            </span>
+          </div>
+
+          <div class="preset-bar soul-tags-bar" id="soul-presets-bar" aria-label="选择或新增灵魂模板"></div>
+
+          <form id="soul-settings-form" class="stack-list">
+            <label id="soul-custom-name-wrap" for="soul-custom-name" hidden>灵魂名称
+              <input
+                type="text"
+                id="soul-custom-name"
+                name="soul_label"
+                maxlength="16"
+                placeholder="起个灵魂名字，如 暴躁鲁迅 / 赛博猫娘"
+              >
+            </label>
+            <label for="soul-md-editor" class="sr-only">灵魂设定内容</label>
+            <textarea
+              id="soul-md-editor"
+              name="soul_md"
+              rows="6"
+              class="code-textarea auto-fit-textarea"
+              placeholder="定义助手的性格人设、吐槽口吻与派单习惯…"
+            ></textarea>
+            <div class="row-actions">
+              <button type="submit" class="btn-primary" id="btn-save-soul">设为当前生效</button>
+              <button type="button" class="btn-secondary" id="btn-save-only-soul" hidden>仅保存模板</button>
+              <button type="button" class="btn-ghost" id="btn-delete-custom-soul" hidden>删除模板</button>
+              <span id="soul-save-feedback" class="muted-text" role="status" aria-live="polite"></span>
+            </div>
+          </form>
         </section>
 
         <!-- Appearance / Identity & Avatar -->
@@ -527,6 +535,57 @@
               placeholder="或输入图片链接 https://…"
             >
             <button type="button" class="btn-secondary" id="btn-avatar-apply-url">应用链接</button>
+          </div>
+
+          <div class="settings-section-divider"></div>
+
+          <h2 class="pane-title">站点图标</h2>
+
+          <div class="avatar-config-card">
+            <div class="favicon-preview-box">
+              <img
+                src="./favicon.png?v=black"
+                alt="站点图标"
+                width="36"
+                height="36"
+                class="favicon-preview-lg"
+                id="cfg-favicon-preview"
+              >
+            </div>
+            <div class="avatar-config-controls">
+              <div class="row-actions">
+                <label class="btn-primary file-upload-btn" for="cfg-favicon-file">上传图标</label>
+                <input
+                  type="file"
+                  id="cfg-favicon-file"
+                  accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml,image/x-icon"
+                  class="sr-only"
+                >
+                <button type="button" class="btn-secondary" id="btn-favicon-reset">恢复默认</button>
+                <span id="favicon-save-feedback" class="muted-text" role="status" aria-live="polite"></span>
+              </div>
+
+              <div class="avatar-presets-row" id="favicon-presets-bar">
+                <button type="button" class="avatar-preset-chip" data-favicon-preset="./favicon.png?v=black">
+                  <img src="./favicon.png?v=black" alt="" width="20" height="20">
+                  <span>像素黑兔</span>
+                </button>
+                <button type="button" class="avatar-preset-chip" data-favicon-preset="./dva2.jpg">
+                  <img src="./dva2.jpg" alt="" width="20" height="20">
+                  <span>默认 D.va</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="avatar-url-row">
+            <input
+              type="url"
+              id="cfg-favicon-url"
+              class="full-input"
+              placeholder="或输入图标链接 https://…"
+            >
+            <button type="button" class="btn-secondary" id="btn-favicon-apply-url">应用链接</button>
           </div>
         </section>
 
@@ -681,6 +740,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="./assets/app.js?v=44"></script>
+  <script type="module" src="./assets/app.js?v=45"></script>
 </body>
 </html>

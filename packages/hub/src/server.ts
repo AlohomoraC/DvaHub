@@ -215,8 +215,16 @@ export interface AssistantAppearanceProfile {
   name: string;
   welcomeTitle: string;
   avatarUrl: string;
+  faviconUrl: string;
   isCustomAvatar: boolean;
+  isCustomFavicon: boolean;
   updatedAt: number;
+}
+
+export interface CustomSoulProfile {
+  id: string;
+  label: string;
+  markdown: string;
 }
 
 export interface SecuritySettingsConfig {
@@ -1942,6 +1950,37 @@ export class DvaHubServer {
         return;
       }
 
+      if ((method === 'GET' || method === 'HEAD') && pathname === '/api/v1/favicon') {
+        const appearance = this.db.getSetting<{ rawFavicon?: string; updatedAt?: number }>('appearance');
+        const raw = appearance?.rawFavicon || this.options.config.assistant?.favicon_url || '';
+        const dataMatch = raw.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/);
+        if (dataMatch) {
+          const mime = dataMatch[1]!;
+          const buf = Buffer.from(dataMatch[2]!, 'base64');
+          res.writeHead(200, {
+            'Content-Type': mime,
+            'Content-Length': buf.length,
+            'Cache-Control': url.searchParams.has('v')
+              ? 'public, max-age=31536000, immutable'
+              : 'no-cache',
+          });
+          res.end(method === 'HEAD' ? undefined : buf);
+          return;
+        }
+        if (/^https?:\/\//i.test(raw)) {
+          res.writeHead(302, { Location: raw, 'Cache-Control': 'no-cache' });
+          res.end();
+          return;
+        }
+        if (raw.startsWith('./')) {
+          const cleanStaticPath = `/${raw.slice(2).split('?')[0] || 'favicon.png'}`;
+          this.serveStaticWebAsset(cleanStaticPath, res, method === 'HEAD');
+          return;
+        }
+        this.serveStaticWebAsset('/favicon.png', res, method === 'HEAD');
+        return;
+      }
+
       if ((method === 'GET' || method === 'HEAD') && pathname === '/api/v1/avatar') {
         const appearance = this.db.getSetting<{ rawAvatar?: string; updatedAt?: number }>('appearance');
         const raw = appearance?.rawAvatar || this.options.config.assistant?.avatar_url || '';
@@ -2407,6 +2446,7 @@ export class DvaHubServer {
       if (method === 'GET' && pathname === '/api/v1/context') {
         this.sendJson(res, 200, {
           soulMd: this.contextEngine.readSoulMd(),
+          customSouls: this.getCustomSouls(),
           memoryMd: this.contextEngine.readStartupMemoryMd(),
           projectNotes: this.contextEngine.listProjectNotes(),
         });
@@ -2414,15 +2454,81 @@ export class DvaHubServer {
       }
 
       if (method === 'GET' && pathname === '/api/v1/context/soul') {
-        this.sendJson(res, 200, { soulMd: this.contextEngine.readSoulMd() });
+        this.sendJson(res, 200, {
+          soulMd: this.contextEngine.readSoulMd(),
+          customSouls: this.getCustomSouls(),
+        });
         return;
       }
 
       if (method === 'PUT' && pathname === '/api/v1/context/soul') {
-        const body = await this.readJsonBody<{ markdown: string }>(req);
-        const saved = this.contextEngine.writeSoulMd(String(body.markdown ?? ''));
-        this.broadcastEvent({ type: 'memory.updated', scope: 'soul' });
-        this.sendJson(res, 200, { ok: true, soulMd: saved });
+        const body = await this.readJsonBody<{
+          markdown?: string;
+          activate?: boolean;
+          upsertCustom?: { id?: string; label?: string; markdown?: string };
+          deleteCustomId?: string;
+        }>(req);
+
+        let customSouls = this.getCustomSouls();
+
+        if (body.deleteCustomId) {
+          const targetId = String(body.deleteCustomId).trim();
+          customSouls = customSouls.filter((item) => item.id !== targetId);
+          this.db.setSetting('soul_library', { customSouls });
+        }
+
+        let upsertedItem: CustomSoulProfile | null = null;
+        if (body.upsertCustom) {
+          const label = String(body.upsertCustom.label ?? '').trim();
+          const md = String(body.upsertCustom.markdown ?? '').trim();
+          if (!label || Array.from(label).length > 16) {
+            this.sendJson(res, 400, { error: '灵魂名称请控制在 1~16 个字符以内' });
+            return;
+          }
+          if (!md) {
+            this.sendJson(res, 400, { error: '灵魂设定内容不能为空' });
+            return;
+          }
+          const incomingId = String(body.upsertCustom.id ?? '').trim();
+          const resolvedId =
+            incomingId && incomingId.startsWith('custom_')
+              ? incomingId
+              : `custom_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+          upsertedItem = { id: resolvedId, label, markdown: `${md}\n` };
+          const existingIdx = customSouls.findIndex((x) => x.id === resolvedId);
+          if (existingIdx >= 0) {
+            customSouls[existingIdx] = upsertedItem;
+          } else {
+            if (customSouls.length >= 16) {
+              this.sendJson(res, 400, { error: '自定义灵魂数量已达上限（最多 16 个）' });
+              return;
+            }
+            customSouls.push(upsertedItem);
+          }
+          this.db.setSetting('soul_library', { customSouls });
+        }
+
+        const shouldActivate =
+          body.activate !== undefined
+            ? Boolean(body.activate)
+            : body.markdown !== undefined && !body.upsertCustom && !body.deleteCustomId;
+
+        let activeSoulMd = this.contextEngine.readSoulMd();
+        if (shouldActivate) {
+          const targetMd = upsertedItem
+            ? upsertedItem.markdown
+            : String(body.markdown ?? '').trim();
+          activeSoulMd = this.contextEngine.writeSoulMd(targetMd);
+          this.broadcastEvent({ type: 'memory.updated', scope: 'soul' });
+        }
+
+        this.sendJson(res, 200, {
+          ok: true,
+          activated: shouldActivate,
+          soulMd: activeSoulMd,
+          customSouls,
+          savedCustom: upsertedItem,
+        });
         return;
       }
 
@@ -2866,12 +2972,14 @@ export class DvaHubServer {
           name?: string;
           welcomeTitle?: string;
           avatarUrl?: string;
+          faviconUrl?: string;
         }>(req, 3 * 1024 * 1024);
 
         const prev = this.db.getSetting<{
           name?: string;
           welcomeTitle?: string;
           rawAvatar?: string;
+          rawFavicon?: string;
           updatedAt?: number;
         }>('appearance');
         const curProfile = this.getAssistantProfile();
@@ -2905,28 +3013,61 @@ export class DvaHubServer {
           nextWelcome = trimmedWelcome || `嗨，我是 ${nextName}`;
         }
 
+        const validateImageSetting = (
+          rawInput: string,
+          defaultFallback: string,
+          allowIcoSvg: boolean,
+        ): { ok: true; value: string } | { ok: false; error: string } => {
+          const raw = rawInput.trim();
+          if (!raw || raw === 'default' || raw === defaultFallback) {
+            return { ok: true, value: defaultFallback };
+          }
+          const dataRe = allowIcoSvg
+            ? /^data:image\/(png|jpeg|jpg|webp|gif|svg\+xml|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/=\s]+$/
+            : /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/;
+          if (dataRe.test(raw)) {
+            if (Buffer.byteLength(raw, 'utf8') > 2 * 1024 * 1024) {
+              return { ok: false, error: '图片体积过大，请选择 2MB 以内的图片' };
+            }
+            return { ok: true, value: raw };
+          }
+          if (/^\.\/[a-zA-Z0-9._-]+(\?[a-zA-Z0-9=&._-]+)?$/.test(raw)) {
+            return { ok: true, value: raw };
+          }
+          if (/^https?:\/\/[^\s"'<>]+$/i.test(raw) && raw.length <= 2048) {
+            return { ok: true, value: raw };
+          }
+          return { ok: false, error: '不支持的图片格式，请上传图片或输入有效的图片链接' };
+        };
+
         let nextRawAvatar =
           prev?.rawAvatar?.trim() ||
           this.options.config.assistant?.avatar_url?.trim() ||
           './dva2.jpg';
         if (body.avatarUrl !== undefined) {
-          const raw = String(body.avatarUrl ?? '').trim();
-          if (!raw || raw === 'default' || raw === './dva2.jpg') {
-            nextRawAvatar = './dva2.jpg';
-          } else if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/.test(raw)) {
-            if (Buffer.byteLength(raw, 'utf8') > 2 * 1024 * 1024) {
-              this.sendJson(res, 400, { error: '图片体积过大，请选择 2MB 以内的图片' });
-              return;
-            }
-            nextRawAvatar = raw;
-          } else if (/^\.\/[a-zA-Z0-9._-]+(\?[a-zA-Z0-9=&._-]+)?$/.test(raw)) {
-            nextRawAvatar = raw;
-          } else if (/^https?:\/\/[^\s"'<>]+$/i.test(raw) && raw.length <= 2048) {
-            nextRawAvatar = raw;
-          } else {
-            this.sendJson(res, 400, { error: '不支持的头像格式，请上传图片或输入有效的图片链接' });
+          const checked = validateImageSetting(String(body.avatarUrl ?? ''), './dva2.jpg', false);
+          if (!checked.ok) {
+            this.sendJson(res, 400, { error: checked.error });
             return;
           }
+          nextRawAvatar = checked.value;
+        }
+
+        let nextRawFavicon =
+          prev?.rawFavicon?.trim() ||
+          this.options.config.assistant?.favicon_url?.trim() ||
+          './favicon.png?v=black';
+        if (body.faviconUrl !== undefined) {
+          const checked = validateImageSetting(
+            String(body.faviconUrl ?? ''),
+            './favicon.png?v=black',
+            true,
+          );
+          if (!checked.ok) {
+            this.sendJson(res, 400, { error: checked.error });
+            return;
+          }
+          nextRawFavicon = checked.value;
         }
 
         const updatedAt = Date.now();
@@ -2934,6 +3075,7 @@ export class DvaHubServer {
           name: nextName,
           welcomeTitle: nextWelcome,
           rawAvatar: nextRawAvatar,
+          rawFavicon: nextRawFavicon,
           updatedAt,
         });
         this.broadcastEvent({ type: 'config.updated' });
@@ -4023,6 +4165,18 @@ export class DvaHubServer {
     return [host, portPart !== '' && Number.isFinite(parsed) ? parsed : 18800];
   }
 
+  private getCustomSouls(): CustomSoulProfile[] {
+    const saved = this.db.getSetting<{ customSouls?: CustomSoulProfile[] }>('soul_library');
+    if (!Array.isArray(saved?.customSouls)) return [];
+    return saved.customSouls.filter(
+      (x) =>
+        x &&
+        typeof x.id === 'string' &&
+        typeof x.label === 'string' &&
+        typeof x.markdown === 'string',
+    );
+  }
+
   private getPublicAvatarUrl(): string {
     const appearance = this.db.getSetting<{ rawAvatar?: string; updatedAt?: number }>('appearance');
     const raw =
@@ -4036,11 +4190,25 @@ export class DvaHubServer {
     return raw;
   }
 
+  private getPublicFaviconUrl(): string {
+    const appearance = this.db.getSetting<{ rawFavicon?: string; updatedAt?: number }>('appearance');
+    const raw =
+      appearance?.rawFavicon?.trim() || this.options.config.assistant?.favicon_url?.trim() || '';
+    if (!raw || raw === './favicon.png?v=black') {
+      return './favicon.png?v=black';
+    }
+    if (raw.startsWith('data:image/')) {
+      return `/api/v1/favicon?v=${appearance?.updatedAt || 1}`;
+    }
+    return raw;
+  }
+
   public getAssistantProfile(): AssistantAppearanceProfile {
     const saved = this.db.getSetting<{
       name?: string;
       welcomeTitle?: string;
       rawAvatar?: string;
+      rawFavicon?: string;
       updatedAt?: number;
     }>('appearance');
     const cfgAssistant = this.options.config.assistant;
@@ -4055,11 +4223,14 @@ export class DvaHubServer {
         `嗨，我是 ${name}`
       ).trim() || `嗨，我是 ${name}`;
     const avatarUrl = this.getPublicAvatarUrl();
+    const faviconUrl = this.getPublicFaviconUrl();
     return {
       name,
       welcomeTitle,
       avatarUrl,
+      faviconUrl,
       isCustomAvatar: avatarUrl !== './dva2.jpg',
+      isCustomFavicon: faviconUrl !== './favicon.png?v=black',
       updatedAt: saved?.updatedAt ?? 0,
     };
   }
