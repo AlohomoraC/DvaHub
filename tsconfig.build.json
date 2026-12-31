@@ -1,0 +1,15 @@
+{
+  "files": [],
+  "references": [
+    { "path": "packages/protocol" },
+    { "path": "packages/drivers/driver-external-sock" },
+    { "path": "packages/drivers/driver-codex" },
+    { "path": "packages/drivers/driver-claude" },
+    { "path": "packages/drivers/driver-antigravity" },
+    { "path": "packages/drivers/driver-dsh" },
+    { "path": "packages/drivers/driver-builtin" },
+    { "path": "integrations/dsh-cordis-plugin" },
+    { "path": "packages/hub" },
+    { "path": "packages/node" }
+  ]
+}

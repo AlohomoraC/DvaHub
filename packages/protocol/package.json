@@ -1,0 +1,19 @@
+{
+  "name": "@dva/protocol",
+  "version": "0.1.0",
+  "description": "Shared Hub<->Node WSS JSON-RPC 2.0 protocol, domain models, HITL, Voice, and AgentDriver SPI for D.va",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "clean": "tsc -b --clean"
+  }
+}

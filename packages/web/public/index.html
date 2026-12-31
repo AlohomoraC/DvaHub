@@ -1,0 +1,674 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#faf9f5" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#191917" media="(prefers-color-scheme: dark)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>D.va</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./favicon.png?v=black" type="image/png">
+  <link rel="apple-touch-icon" href="./favicon.png?v=black">
+  <link rel="stylesheet" href="./styles.css?v=43">
+</head>
+<body>
+  <div class="workspace-shell" id="workspace-shell">
+    <!-- Left Sidebar -->
+    <aside class="sidebar" id="sidebar" aria-label="导航与历史">
+      <div class="sidebar-top">
+        <div class="brand-row">
+          <img src="./dva2.jpg" alt="D.va" width="26" height="26" class="dva-avatar-xs" data-dva-avatar="1">
+          <span class="brand-name" id="brand-home">D.va</span>
+          <button type="button" class="icon-btn desktop-only push-end" id="btn-collapse-sidebar" aria-label="收起列表栏" title="收起列表栏">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="2.5" width="12" height="11" rx="2"></rect>
+              <path d="M6 2.5v11M4.5 8l-1 0"></path>
+            </svg>
+          </button>
+          <button type="button" class="icon-btn mobile-only push-end" id="btn-close-sidebar" aria-label="收起侧栏">✕</button>
+        </div>
+
+        <button type="button" class="new-chat-btn" id="btn-new-chat">新对话</button>
+      </div>
+
+      <div class="sidebar-scroll">
+        <div class="sidebar-section-head">
+          <span>对话</span>
+          <span class="group-count" id="convs-group-count"></span>
+        </div>
+        <div id="sidebar-convs-list" class="threads-list"></div>
+      </div>
+
+      <div class="sidebar-footer">
+        <div id="sidebar-devices-list" class="devices-mini-list"></div>
+        <button type="button" class="settings-trigger-btn" id="btn-open-settings">
+          <span>设置</span>
+          <span class="badge-dot" id="settings-hitl-dot" hidden></span>
+        </button>
+      </div>
+    </aside>
+
+    <div class="sidebar-backdrop" id="sidebar-backdrop" aria-hidden="true" hidden></div>
+
+    <div
+      class="sidebar-resizer"
+      id="sidebar-resizer"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="拖拽调整左侧栏宽度"
+      tabindex="0"
+    ></div>
+
+    <!-- Main Conversation Stage -->
+    <div class="stage">
+      <header class="stage-header">
+        <div class="stage-header-left">
+          <button type="button" class="icon-btn sidebar-expand-btn" id="btn-expand-sidebar" aria-label="展开列表栏" title="展开列表栏" hidden>
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="2.5" width="12" height="11" rx="2"></rect>
+              <path d="M6 2.5v11"></path>
+            </svg>
+          </button>
+          <button type="button" class="icon-btn mobile-only" id="btn-open-sidebar" aria-label="打开侧栏">☰</button>
+          <button type="button" class="header-back-btn" id="btn-stage-back" hidden></button>
+          <h1 class="current-thread-title" id="stage-title">新对话</h1>
+          <span class="status-chip" id="stage-status-chip" hidden></span>
+          <span class="header-inline-meta" id="stage-inline-meta" hidden></span>
+        </div>
+
+        <div class="stage-header-devices" id="header-devices-bar"></div>
+
+        <div class="stage-header-actions" id="stage-task-actions" hidden>
+          <button type="button" class="toolbar-btn primary-tint" id="btn-stage-retry" hidden>重新执行</button>
+          <button type="button" class="toolbar-btn" id="btn-stage-diff" aria-expanded="false">
+            <span id="stage-diff-label">变更</span>
+            <span class="count-pill" id="stage-diff-count" hidden>0</span>
+          </button>
+          <button type="button" class="toolbar-btn danger-tint" id="btn-stage-stop" hidden>停止</button>
+        </div>
+      </header>
+
+      <div class="collab-tabs-bar" id="collab-tabs-bar" hidden></div>
+      <div class="approval-toast" id="hitl-strip" hidden aria-live="polite"></div>
+
+      <main class="chat-scroll" id="chat-scroll">
+        <div class="chat-column" id="chat-column">
+          <section class="welcome-hero" id="welcome-hero">
+            <img src="./dva2.jpg" alt="D.va" class="dva-avatar-hero" width="76" height="76" data-dva-avatar="1">
+            <h2 class="welcome-title">嗨，我是 D.va</h2>
+
+            <div class="starter-chips">
+              <button type="button" class="starter-chip" data-prompt="汇总当前在线客户端与任务状态">任务状态</button>
+              <button type="button" class="starter-chip" data-prompt="和我讨论一下技术方案或代码架构">探讨方案</button>
+              <button type="button" class="starter-chip" data-prompt="记住：汇报结果时先给核心结论">记录偏好</button>
+            </div>
+          </section>
+
+          <div id="messages-list" class="messages-list"></div>
+        </div>
+      </main>
+
+      <div class="h5-composer-fab mobile-only" id="h5-composer-fab">
+        <button
+          type="button"
+          class="h5-fab-stop-btn"
+          id="btn-h5-stop"
+          aria-label="终止当前回复"
+          hidden
+        >■ 停止</button>
+        <button
+          type="button"
+          class="h5-fab-open-btn"
+          id="btn-h5-open-composer"
+          aria-expanded="false"
+          aria-controls="dispatch-form"
+        >
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M11.5 2.5l2 2L5.2 12.8l-2.7.7.7-2.7L11.5 2.5z"></path>
+          </svg>
+          <span id="h5-fab-label">发消息</span>
+        </button>
+      </div>
+
+      <footer class="composer-wrap" id="composer-wrap">
+        <div id="composer-error-banner" class="inline-alert-banner" role="alert" hidden></div>
+        <div id="composer-reply-bar" class="composer-reply-bar" hidden>
+          <span class="composer-reply-text" id="composer-reply-label"></span>
+          <button type="button" class="icon-btn btn-xs" id="btn-cancel-reply-task" aria-label="取消关联任务">✕</button>
+        </div>
+        <form id="dispatch-form" class="composer-card">
+          <div id="composer-attachments-strip" class="composer-attachments-strip" hidden></div>
+          <label for="dispatch-input" class="sr-only">发消息或交代任务</label>
+          <textarea
+            id="dispatch-input"
+            name="prompt"
+            rows="1"
+            placeholder="发消息或交代任务…"
+            enterkeyhint="send"
+          ></textarea>
+          <div class="composer-bottom-bar">
+            <div class="composer-bottom-left">
+              <label
+                class="composer-attach-btn"
+                id="btn-attach-image"
+                title="上传图片"
+              >
+                <input
+                  type="file"
+                  id="composer-image-input"
+                  accept="image/*"
+                  multiple
+                  class="composer-file-overlay"
+                  aria-label="上传图片"
+                >
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="2" y="2.5" width="12" height="11" rx="2.2"></rect>
+                  <circle cx="5.7" cy="6.1" r="1.1"></circle>
+                  <path d="M2.6 11.4l3.2-3.2a1 1 0 0 1 1.4 0l1.9 1.9 1.5-1.5a1 1 0 0 1 1.4 0l1.4 1.4"></path>
+                </svg>
+                <span class="composer-attach-label mobile-only">图片</span>
+              </label>
+              <button
+                type="button"
+                class="composer-collapse-btn mobile-only"
+                id="btn-h5-close-composer"
+                aria-label="收起输入框"
+                title="收起输入框"
+              >
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M4 6l4 4 4-4"></path>
+                </svg>
+              </button>
+            </div>
+            <div class="composer-model-wrap" id="composer-model-wrap" hidden>
+              <button
+                type="button"
+                class="composer-model-pill"
+                id="btn-composer-model"
+                aria-haspopup="menu"
+                aria-expanded="false"
+                title="切换 D.va 模型"
+              >
+                <span class="status-dot online" id="composer-model-dot"></span>
+                <span id="composer-model-label" class="composer-model-name"></span>
+                <span id="composer-model-quota" class="composer-model-quota" hidden></span>
+                <span class="composer-model-caret" aria-hidden="true">▾</span>
+              </button>
+              <div
+                id="composer-model-menu"
+                class="composer-model-menu"
+                focusgroup="menu nomemory"
+                aria-labelledby="btn-composer-model"
+                hidden
+              ></div>
+            </div>
+            <button type="submit" class="send-btn" id="btn-send" aria-label="发送">↑</button>
+          </div>
+        </form>
+      </footer>
+      <div id="sr-live-announcer" class="sr-only" aria-live="polite"></div>
+    </div>
+
+    <!-- Right-Side Artifact & Diff Inspector Pane (Claude Artifacts / Codex Review Style) -->
+    <aside class="inspector-pane" id="inspector-pane" aria-label="产出文件与代码变更" hidden>
+      <header class="inspector-header">
+        <div class="inspector-title-wrap">
+          <span class="inspector-title" id="inspector-active-filename">产出文件</span>
+          <span class="inspector-stat" id="inspector-active-stat"></span>
+        </div>
+        <div class="inspector-controls">
+          <div class="segmented-tabs" id="inspector-mode-tabs" role="tablist" aria-label="视图模式">
+            <button type="button" class="seg-tab active" data-imode="preview" role="tab" aria-selected="true">预览</button>
+            <button type="button" class="seg-tab" data-imode="diff" role="tab" aria-selected="false">Diff</button>
+          </div>
+          <button type="button" class="icon-btn" id="btn-close-inspector" aria-label="关闭面板">✕</button>
+        </div>
+      </header>
+
+      <div class="inspector-files-strip" id="inspector-files-strip" hidden></div>
+
+      <div class="inspector-body" id="inspector-body"></div>
+
+      <footer class="inspector-footer" id="inspector-footer">
+        <div id="inspector-line-comments" class="stack-list"></div>
+        <div class="inspector-rework-row">
+          <input type="text" id="inspector-rework-input" class="full-input" placeholder="输入修改意见，打回客户端返工…">
+          <button type="button" class="toolbar-btn" id="btn-inspector-rework">返工</button>
+          <button type="button" class="toolbar-btn primary-tint" id="btn-inspector-merge" hidden>合并分支</button>
+        </div>
+        <p id="inspector-feedback" class="muted-text" hidden></p>
+      </footer>
+    </aside>
+  </div>
+
+  <!-- Email OTP & Security Bootstrap Login Modal -->
+  <dialog id="login-dialog" aria-labelledby="login-dialog-title" class="modal-dialog narrow-modal">
+    <div class="login-hero">
+      <img src="./dva2.jpg" alt="D.va" width="72" height="72" class="dva-avatar-hero" data-dva-avatar="1">
+      <h1 id="login-dialog-title">登录 D.va</h1>
+    </div>
+
+    <div class="modal-body stack-list">
+      <!-- Primary Email OTP Verification Flow -->
+      <div id="login-email-flow" class="stack-list">
+        <div id="login-step-email" class="stack-list">
+          <input
+            type="email"
+            id="login-email-input"
+            placeholder="输入管理员白名单邮箱"
+            autocomplete="email"
+            class="full-input"
+          >
+          <button type="button" class="btn-primary full-btn" id="btn-send-otp">获取邮箱验证码</button>
+        </div>
+
+        <div id="login-step-code" class="stack-list" hidden>
+          <div class="otp-target-hint" id="otp-sent-hint"></div>
+          <input
+            type="text"
+            id="login-otp-input"
+            inputmode="numeric"
+            autocomplete="one-time-code"
+            maxlength="6"
+            placeholder="输入 6 位数字验证码"
+            class="full-input otp-code-input"
+          >
+          <button type="button" class="btn-primary full-btn" id="btn-verify-otp">验证并登录</button>
+          <div class="otp-sub-actions">
+            <button type="button" class="link-btn" id="btn-change-email">更换邮箱</button>
+            <button type="button" class="link-btn" id="btn-resend-otp">重新发送</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Initial Bootstrap Flow (only shown before SMTP is configured) -->
+      <form id="login-form" class="stack-list" hidden>
+        <p class="login-caption">首次启用邮箱验证，请先输入初始引导口令进入安全面板配置发信服务</p>
+        <input type="password" id="login-password" placeholder="输入初始引导口令" class="full-input">
+        <button type="submit" class="btn-primary full-btn">进入安全配置</button>
+      </form>
+
+      <p id="login-error" class="error-text" hidden></p>
+      <p id="login-ttl-caption" class="login-caption">邮箱验证通过后保存 7 天登录态</p>
+    </div>
+  </dialog>
+
+  <!-- Minimalist Settings Modal -->
+  <dialog id="settings-dialog" closedby="any" aria-labelledby="settings-dialog-title" class="modal-dialog settings-modal">
+    <div class="modal-header">
+      <h1 id="settings-dialog-title">设置</h1>
+      <form method="dialog">
+        <button type="submit" value="cancel" class="btn-ghost">关闭</button>
+      </form>
+    </div>
+
+    <div class="settings-layout">
+      <nav class="settings-tabs" aria-label="设置分类">
+        <button type="button" class="settings-tab active" data-stab="models">模型</button>
+        <button type="button" class="settings-tab" data-stab="nodes">客户端</button>
+        <button type="button" class="settings-tab" data-stab="memory">记忆</button>
+        <button type="button" class="settings-tab" data-stab="appearance">外观</button>
+        <button type="button" class="settings-tab" data-stab="security">安全</button>
+      </nav>
+
+      <div class="settings-content">
+        <!-- Models -->
+        <section id="stab-models" class="stack-list">
+          <h2 class="pane-title" id="models-pane-title">D.va 模型</h2>
+
+          <div id="dva-model-runtime-card" class="model-runtime-card"></div>
+
+          <div id="model-presets-bar" class="provider-choice-grid" role="radiogroup" aria-label="选择 D.va 模型提供方"></div>
+
+          <form id="model-settings-form" class="stack-list">
+            <input type="hidden" id="cfg-router-provider" name="provider" value="codex">
+
+            <div class="field-grid">
+              <label class="span-2" for="cfg-router-model">
+                <span class="field-label-row">
+                  <span>模型名称</span>
+                  <small id="cfg-model-status-hint" class="muted-text" style="margin:0;font-weight:400"></small>
+                </span>
+                <input
+                  type="text"
+                  id="cfg-router-model"
+                  name="model"
+                  placeholder="输入或选择下方模型"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck="false"
+                >
+              </label>
+
+              <div class="span-2 model-suggestions-row" id="model-quick-picks"></div>
+
+              <label class="span-2" id="cfg-api-url-wrap" for="cfg-router-url">API 地址
+                <input
+                  type="url"
+                  id="cfg-router-url"
+                  name="base_url"
+                  placeholder="https://api.deepseek.com/v1"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck="false"
+                >
+              </label>
+              <label class="span-2" id="cfg-api-key-wrap" for="cfg-router-key">
+                <span class="field-label-row">
+                  <span>API Key</span>
+                  <small id="cfg-router-key-hint" class="muted-text" style="margin:0;font-weight:400"></small>
+                </span>
+                <input
+                  type="password"
+                  id="cfg-router-key"
+                  name="api_key"
+                  placeholder="填写密钥后方可启用该接口"
+                  autocomplete="off"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck="false"
+                >
+              </label>
+            </div>
+
+            <div class="row-actions">
+              <button type="button" class="btn-secondary" id="btn-save-only-model" hidden>仅保存配置</button>
+              <button type="submit" class="btn-primary" id="btn-save-model">保存配置</button>
+              <button type="button" class="btn-secondary" id="btn-test-router">测试连接</button>
+              <span id="model-save-feedback" class="muted-text" role="status" aria-live="polite"></span>
+            </div>
+          </form>
+        </section>
+
+        <!-- Client Nodes & Multi-Agent Matrix -->
+        <section id="stab-nodes" class="stack-list" hidden>
+          <div class="row-between">
+            <div class="nodes-head-group">
+              <h2 class="pane-title">客户端与 Agent</h2>
+              <span id="nodes-summary-meta" class="muted-text" style="margin:0"></span>
+            </div>
+            <button type="button" class="btn-primary" id="btn-generate-pair">接入新设备</button>
+          </div>
+
+          <div id="pair-wizard-box" class="onboard-box" hidden></div>
+          <div id="machines-list" class="stack-list"></div>
+        </section>
+
+        <!-- Memory & Soul -->
+        <section id="stab-memory" class="stack-list" hidden>
+          <div class="row-between">
+            <h2 class="pane-title">灵魂设定</h2>
+            <div class="preset-bar" id="soul-presets-bar" aria-label="灵魂预设">
+              <button type="button" class="chip-btn" data-soul-preset="lead">研发主管</button>
+              <button type="button" class="chip-btn" data-soul-preset="jarvis">贾维斯</button>
+              <button type="button" class="chip-btn" data-soul-preset="hacker">极简黑客</button>
+              <button type="button" class="chip-btn" data-soul-preset="advisor">技术顾问</button>
+            </div>
+          </div>
+          <form id="soul-settings-form" class="stack-list">
+            <label for="soul-md-editor" class="sr-only">灵魂设定</label>
+            <textarea
+              id="soul-md-editor"
+              name="soul_md"
+              rows="6"
+              class="code-textarea auto-fit-textarea"
+              placeholder="定义助手的角色定位、沟通语气与调度原则…"
+            ></textarea>
+            <div class="row-actions">
+              <button type="submit" class="btn-primary" id="btn-save-soul">保存灵魂</button>
+              <span id="soul-save-feedback" class="muted-text" role="status" aria-live="polite"></span>
+            </div>
+          </form>
+
+          <h2 class="pane-title" style="margin-block-start:0.45rem">全局记忆</h2>
+          <label for="memory-md-editor" class="sr-only">全局记忆</label>
+          <textarea
+            id="memory-md-editor"
+            name="memory_md"
+            rows="8"
+            class="code-textarea auto-fit-textarea"
+            placeholder="记录项目简称或开发习惯…"
+          ></textarea>
+          <div class="row-actions">
+            <button type="button" class="btn-primary" id="btn-save-memory">保存记忆</button>
+            <span id="memory-save-feedback" class="muted-text" role="status" aria-live="polite"></span>
+          </div>
+        </section>
+
+        <!-- Appearance / Identity & Avatar -->
+        <section id="stab-appearance" class="stack-list" hidden>
+          <h2 class="pane-title">助手身份</h2>
+          <form id="identity-settings-form" class="stack-list">
+            <div class="field-grid">
+              <label for="cfg-assistant-name">助手名称
+                <input
+                  type="text"
+                  id="cfg-assistant-name"
+                  name="assistant_name"
+                  maxlength="24"
+                  placeholder="D.va"
+                  required
+                >
+              </label>
+              <label for="cfg-assistant-welcome">首页欢迎语
+                <input
+                  type="text"
+                  id="cfg-assistant-welcome"
+                  name="welcome_title"
+                  maxlength="48"
+                  placeholder="嗨，我是 D.va"
+                >
+              </label>
+            </div>
+            <div class="row-actions">
+              <button type="submit" class="btn-primary" id="btn-save-identity">保存身份</button>
+              <span id="identity-save-feedback" class="muted-text" role="status" aria-live="polite"></span>
+            </div>
+          </form>
+
+          <h2 class="pane-title" style="margin-block-start:0.45rem">聊天头像</h2>
+
+          <div class="avatar-config-card">
+            <img
+              src="./dva2.jpg"
+              alt="D.va"
+              width="64"
+              height="64"
+              class="avatar-preview-lg"
+              id="cfg-avatar-preview"
+              data-dva-avatar="1"
+            >
+            <div class="avatar-config-controls">
+              <div class="row-actions">
+                <label class="btn-primary file-upload-btn" for="cfg-avatar-file">上传图片</label>
+                <input
+                  type="file"
+                  id="cfg-avatar-file"
+                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  class="sr-only"
+                >
+                <button type="button" class="btn-secondary" id="btn-avatar-reset">恢复默认</button>
+                <span id="avatar-save-feedback" class="muted-text"></span>
+              </div>
+
+              <div class="avatar-presets-row" id="avatar-presets-bar">
+                <button type="button" class="avatar-preset-chip" data-avatar-preset="./dva2.jpg">
+                  <img src="./dva2.jpg" alt="" width="22" height="22">
+                  <span>默认 D.va</span>
+                </button>
+                <button type="button" class="avatar-preset-chip" data-avatar-preset="./favicon.png?v=black">
+                  <img src="./favicon.png?v=black" alt="" width="22" height="22">
+                  <span>像素黑兔</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="avatar-url-row">
+            <input
+              type="url"
+              id="cfg-avatar-url"
+              class="full-input"
+              placeholder="或输入图片链接 https://…"
+            >
+            <button type="button" class="btn-secondary" id="btn-avatar-apply-url">应用链接</button>
+          </div>
+        </section>
+
+        <!-- Security: Email OTP Auth, 7-Day Sessions, Real-Time Audit Monitor & Email Reports -->
+        <section id="stab-security" class="stack-list" hidden>
+          <div class="row-between">
+            <h2 class="pane-title">安全监控与操作审计</h2>
+            <div class="row-actions">
+              <button type="button" class="btn-secondary" id="btn-send-digest-report">发送活动汇报邮件</button>
+              <span id="digest-report-feedback" class="muted-text"></span>
+            </div>
+          </div>
+
+          <div class="security-stats-grid">
+            <div class="sec-stat-card">
+              <span class="sec-stat-label">24h 派发任务</span>
+              <strong class="sec-stat-val" id="sec-stat-tasks">0</strong>
+            </div>
+            <div class="sec-stat-card">
+              <span class="sec-stat-label">客户端动作</span>
+              <strong class="sec-stat-val" id="sec-stat-actions">0</strong>
+            </div>
+            <div class="sec-stat-card">
+              <span class="sec-stat-label">活跃登录设备</span>
+              <strong class="sec-stat-val" id="sec-stat-sessions">0</strong>
+            </div>
+            <div class="sec-stat-card">
+              <span class="sec-stat-label">拦截与告警</span>
+              <strong class="sec-stat-val" id="sec-stat-alerts">0</strong>
+            </div>
+          </div>
+
+          <div class="preset-bar" id="audit-filter-bar">
+            <button type="button" class="chip-btn active" data-audit-cat="all">全部轨迹</button>
+            <button type="button" class="chip-btn" data-audit-cat="task">任务</button>
+            <button type="button" class="chip-btn" data-audit-cat="command">命令与执行</button>
+            <button type="button" class="chip-btn" data-audit-cat="file">文件与合并</button>
+            <button type="button" class="chip-btn" data-audit-cat="hitl">高危审批</button>
+            <button type="button" class="chip-btn" data-audit-cat="auth">登录认证</button>
+          </div>
+
+          <div id="security-audits-list" class="audit-feed-box"></div>
+
+          <div class="row-between" style="margin-block-start:0.35rem">
+            <h3 class="sub-heading" style="margin:0">活跃登录设备 · 7 天免重复验证</h3>
+            <button type="button" class="btn-ghost" id="btn-logout-current">注销当前设备</button>
+          </div>
+          <div id="security-sessions-list" class="stack-list"></div>
+
+          <h3 class="sub-heading">邮箱验证码与自动邮件汇报设置</h3>
+          <div class="preset-bar" id="smtp-presets-bar">
+            <button type="button" class="chip-btn" data-smtp-preset="qq">QQ 邮箱预设</button>
+            <button type="button" class="chip-btn" data-smtp-preset="gmail">Gmail 预设</button>
+          </div>
+
+          <form id="security-settings-form" class="stack-list">
+            <div class="field-grid">
+              <label class="span-2">白名单登录邮箱
+                <input
+                  type="text"
+                  id="sec-allowed-emails"
+                  placeholder="you@example.com, team@example.com"
+                >
+              </label>
+              <label>SMTP 服务器
+                <input type="text" id="sec-smtp-host" placeholder="例 smtp.qq.com">
+              </label>
+              <label>SMTP 端口
+                <input type="number" id="sec-smtp-port" value="465">
+              </label>
+              <label>发信邮箱账号
+                <input
+                  type="text"
+                  inputmode="email"
+                  id="sec-smtp-user"
+                  name="dva_smtp_user"
+                  placeholder="填写发信邮箱地址"
+                  autocomplete="off"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck="false"
+                >
+              </label>
+              <label>SMTP 授权码 <small id="sec-smtp-pass-hint" class="muted-text"></small>
+                <input
+                  type="password"
+                  id="sec-smtp-pass"
+                  name="dva_smtp_auth_code"
+                  placeholder="留空则保留当前授权码"
+                  autocomplete="new-password"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck="false"
+                  data-lpignore="true"
+                  data-1p-ignore="true"
+                >
+              </label>
+              <label>汇报接收邮箱
+                <input type="text" id="sec-report-recipients" placeholder="you@example.com, team@example.com">
+              </label>
+              <label>登录态保留天数
+                <input type="number" id="sec-session-days" min="1" max="30" value="7">
+              </label>
+            </div>
+
+            <div class="check-grid">
+              <label class="check-item"><input type="checkbox" id="sec-notify-login" checked><span>新设备登录告警邮件</span></label>
+              <label class="check-item"><input type="checkbox" id="sec-notify-done" checked><span>任务完成摘要邮件</span></label>
+              <label class="check-item"><input type="checkbox" id="sec-notify-failed" checked><span>任务异常中断告警邮件</span></label>
+              <label class="check-item"><input type="checkbox" id="sec-notify-hitl" checked><span>高危操作待确认提醒邮件</span></label>
+            </div>
+
+            <div class="row-actions">
+              <button type="submit" class="btn-primary">保存安全配置</button>
+              <button type="button" class="btn-secondary" id="btn-test-smtp">发送测试邮件</button>
+              <span id="security-save-feedback" class="muted-text"></span>
+            </div>
+          </form>
+        </section>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Diff / Approval Modal -->
+  <dialog id="hitl-dialog" closedby="any" aria-labelledby="hitl-dialog-title" class="modal-dialog hitl-modal">
+    <div class="modal-header">
+      <h1 id="hitl-dialog-title">审阅确认</h1>
+      <form method="dialog">
+        <button type="submit" value="cancel" class="btn-ghost">关闭</button>
+      </form>
+    </div>
+    <div id="hitl-dialog-body" class="modal-body"></div>
+    <div class="modal-footer" id="hitl-dialog-footer">
+      <div class="modal-actions push-end">
+        <button type="button" class="btn-danger" id="btn-hitl-deny">驳回</button>
+        <button type="button" class="btn-secondary" id="btn-hitl-allow-session">本会话免批</button>
+        <button type="button" class="btn-primary" id="btn-hitl-allow" autofocus>批准</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Image Preview Lightbox Modal -->
+  <dialog id="image-lightbox-dialog" closedby="any" aria-label="图片预览" class="image-lightbox-dialog">
+    <div class="lightbox-bar">
+      <span class="lightbox-caption" id="lightbox-caption"></span>
+      <form method="dialog">
+        <button type="submit" value="cancel" class="lightbox-close-btn" aria-label="关闭预览">✕</button>
+      </form>
+    </div>
+    <div class="lightbox-stage" id="lightbox-stage">
+      <img id="lightbox-img" alt="上传图片预览" class="lightbox-img">
+    </div>
+  </dialog>
+
+  <script type="module" src="./assets/app.js?v=43"></script>
+</body>
+</html>

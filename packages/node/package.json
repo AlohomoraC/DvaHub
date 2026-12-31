@@ -1,0 +1,37 @@
+{
+  "name": "@dva/node",
+  "version": "0.1.0",
+  "description": "D.va client daemon node (WSS reverse tunnel, caffeinate keeper, ProjectCoordinator/Worktree, .dva/handoff.md bridge, 3-Tier Policy, Doctor & Service installer)",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "dva-node": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "clean": "tsc -b --clean"
+  },
+  "dependencies": {
+    "@dva/driver-antigravity": "0.1.0",
+    "@dva/driver-builtin": "0.1.0",
+    "@dva/driver-claude": "0.1.0",
+    "@dva/driver-codex": "0.1.0",
+    "@dva/driver-dsh": "0.1.0",
+    "@dva/driver-external-sock": "0.1.0",
+    "@dva/protocol": "0.1.0",
+    "ws": "^8.18.1",
+    "yaml": "^2.7.0"
+  },
+  "devDependencies": {
+    "@dva/dsh-cordis-plugin": "0.1.0",
+    "@dva/hub": "0.1.0"
+  }
+}

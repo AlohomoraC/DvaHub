@@ -1,0 +1,12 @@
+{
+  "name": "@dva/web",
+  "version": "0.1.0",
+  "description": "D.va responsive Desktop/Mobile Web & PWA control surface (Kanban, Side-by-Side Diff HITL, On-Demand Stream Drawer, Voice Walkie-Talkie, and /car Mode)",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/copy-static.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "clean": "rm -rf dist"
+  }
+}

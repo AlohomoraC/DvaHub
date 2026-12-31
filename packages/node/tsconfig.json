@@ -1,0 +1,19 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "references": [
+    { "path": "../protocol" },
+    { "path": "../drivers/driver-external-sock" },
+    { "path": "../drivers/driver-codex" },
+    { "path": "../drivers/driver-claude" },
+    { "path": "../drivers/driver-antigravity" },
+    { "path": "../drivers/driver-dsh" },
+    { "path": "../drivers/driver-builtin" },
+    { "path": "../hub" },
+    { "path": "../../integrations/dsh-cordis-plugin" }
+  ],
+  "include": ["src/**/*.ts"]
+}

@@ -1,0 +1,4 @@
+packages:
+  - "packages/*"
+  - "packages/drivers/*"
+  - "integrations/dsh-cordis-plugin"

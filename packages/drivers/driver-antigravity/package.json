@@ -1,0 +1,22 @@
+{
+  "name": "@dva/driver-antigravity",
+  "version": "0.1.0",
+  "description": "Antigravity LS Connect HTTP+JSON ConversationService + transcript.jsonl tailer AgentDriver for D.va",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "clean": "tsc -b --clean"
+  },
+  "dependencies": {
+    "@dva/protocol": "0.1.0"
+  }
+}

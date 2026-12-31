@@ -1,0 +1,32 @@
+{
+  "name": "Dva 暂存灵感",
+  "siriPhrase": "Dva 暂存灵感",
+  "carPlayCompatible": true,
+  "variables": {
+    "DVA_HUB_URL": "https://dva.example.com"
+  },
+  "actions": [
+    {
+      "action": "is.workflow.actions.dictatetext",
+      "params": { "locale": "zh-CN", "stopListening": "AfterPause" },
+      "outputVar": "idea_text"
+    },
+    {
+      "action": "is.workflow.actions.downloadurl",
+      "params": {
+        "url": "${DVA_HUB_URL}/api/v1/car/idea",
+        "method": "POST",
+        "headers": { "Content-Type": "application/json" },
+        "jsonBody": { "text": "${idea_text}" }
+      },
+      "outputVar": "idea_resp"
+    },
+    {
+      "action": "is.workflow.actions.speaktext",
+      "params": {
+        "text": "${idea_resp.spokenAck}",
+        "waitUntilFinished": true
+      }
+    }
+  ]
+}

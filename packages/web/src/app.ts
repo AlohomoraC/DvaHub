@@ -1,0 +1,7011 @@
+import {
+  buildSemanticTaskProgress,
+  currentTurnMilestones,
+  buildTaskReports,
+  type TaskReport,
+  type AgentSemanticState,
+  type SemanticTaskProgress,
+} from './task-progress.js';
+
+interface MachineDriverInfo {
+  agentKind: string;
+  enabled: boolean;
+  healthy: boolean;
+  version?: string;
+}
+
+interface MachineRecord {
+  machineId: string;
+  displayName: string;
+  drivers: MachineDriverInfo[];
+  status: 'online' | 'offline';
+  lastSeenAt?: number;
+  dataCompliance?: boolean;
+  complianceLocked?: boolean;
+  managerAgent?: string;
+  nodeVersion?: string;
+}
+
+interface ProjectRecord {
+  projectId: string;
+  machineId: string;
+  name: string;
+  rootCwd: string;
+  defaultAgent: string;
+}
+
+interface DiffFileChange {
+  path: string;
+  additions: number;
+  deletions: number;
+  status: 'added' | 'modified' | 'deleted' | 'renamed';
+  afterText?: string;
+  unifiedDiff?: string;
+}
+
+interface TaskRecord {
+  taskId: string;
+  parentTaskId: string | null;
+  originConversationId?: string | null;
+  projectId: string;
+  title: string;
+  prompt?: string;
+  sharedContractMd?: string | null;
+  mode: 'direct' | 'dag_root' | 'dag_child';
+  collaborative?: boolean;
+  sourceChannel?: string;
+  sourceDeviceId?: string | null;
+  assignedAgent?: string | null;
+  status: string;
+  finalSummaryMd: string | null;
+  voiceBrief: string | null;
+  diffStat?: {
+    filesChanged: number;
+    insertions: number;
+    deletions: number;
+    files?: DiffFileChange[];
+  } | null;
+  createdAt?: number;
+  updatedAt: number;
+}
+
+interface ConversationRecord {
+  conversationId: string;
+  title: string;
+  sourceChannel: string;
+  sourceDeviceId: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+interface InteractionRecord {
+  interactionId: string;
+  taskId: string;
+  sessionRefId: string;
+  kind: string;
+  riskLevel: string;
+  payload: Record<string, unknown>;
+  status: string;
+}
+
+interface MessageAttachment {
+  attachmentId: string;
+  kind: 'image';
+  mimeType: string;
+  fileName: string;
+  sizeBytes: number;
+  width?: number | null;
+  height?: number | null;
+  url: string;
+  createdAt?: number;
+}
+
+interface PendingComposerAttachment {
+  localId: string;
+  previewUrl: string;
+  fileName: string;
+  mimeType: string;
+  width?: number | null;
+  height?: number | null;
+  status: 'uploading' | 'ready' | 'error';
+  attachment?: MessageAttachment;
+  error?: string;
+}
+
+interface ThreadMessageRecord {
+  messageId: string;
+  threadId: string;
+  role: 'user' | 'assistant' | 'system';
+  contentMd: string;
+  sourceChannel?: string | null;
+  sourceDeviceId?: string | null;
+  meta: Record<string, unknown> | null;
+  createdAt: number;
+}
+
+interface MilestoneRecord {
+  id: number;
+  phase: string;
+  summaryText: string;
+  checklist: Array<{ title: string; status: string }> | null;
+  createdAt?: number;
+}
+
+interface LineComment {
+  filePath: string;
+  line: number;
+  side: 'old' | 'new';
+  comment: string;
+}
+
+interface SecurityAuditRecord {
+  id: number;
+  category: 'auth' | 'task' | 'command' | 'file' | 'hitl' | 'config' | 'node';
+  action: string;
+  severity: 'info' | 'warn' | 'critical';
+  actor: string;
+  ipAddress: string | null;
+  target: string | null;
+  summary: string;
+  detail: Record<string, unknown> | null;
+  createdAt: number;
+}
+
+interface WebSessionInfo {
+  sessionId: string;
+  email: string | null;
+  label: string;
+  ipAddress: string | null;
+  userAgent: string | null;
+  createdAt: number;
+  lastSeenAt: number;
+  expiresAt: number;
+  isCurrent?: boolean;
+}
+
+interface BrainQuotaInfo {
+  available: boolean;
+  remainingPercent: number | null;
+  secondaryRemainingPercent?: number | null;
+  summaryText: string;
+  shortBadge: string;
+  resetLabel?: string | null;
+  tone: 'ok' | 'warn' | 'low';
+  updatedAt: number;
+}
+
+interface BrainRuntimeSnapshot {
+  configuredProvider: string;
+  configuredModel: string;
+  activeProvider: string;
+  activeProviderLabel: string;
+  resolvedModel: string;
+  status: 'ready' | 'failover' | 'unconfigured';
+  locationLabel: string;
+  detail: string;
+  composerBadge: string;
+  codexDefaultModel: string | null;
+  codexCliVersion: string | null;
+  quota?: BrainQuotaInfo | null;
+}
+
+interface BrainProviderChoice {
+  id: string;
+  label: string;
+  needsApiKey: boolean;
+  ready: boolean;
+  statusTone: 'online' | 'warn' | 'unready';
+  statusBadge: string;
+  hasApiKey: boolean;
+  maskedApiKey: string;
+  defaultModel: string;
+  savedModel: string;
+  savedBaseUrl: string;
+  suggestedModels: Array<{ id: string; label: string }>;
+  quota?: BrainQuotaInfo | null;
+}
+
+interface AssistantIdentity {
+  name: string;
+  welcomeTitle: string;
+  avatarUrl: string;
+}
+
+interface AppState {
+  assistant?: AssistantIdentity;
+  avatarUrl?: string;
+  machines: MachineRecord[];
+  projects: ProjectRecord[];
+  tasks: TaskRecord[];
+  conversations: ConversationRecord[];
+  pendingInteractions: InteractionRecord[];
+  brainRuntime?: BrainRuntimeSnapshot;
+  brainProviders?: BrainProviderChoice[];
+  brainSummary?: {
+    routerProvider: string;
+    routerModel: string;
+    routerHasKey: boolean;
+  };
+}
+
+let modelProvidersCache: BrainProviderChoice[] = [];
+let selectedDraftProvider = 'codex';
+let savedRouterProvider = 'codex';
+
+const state: AppState = {
+  machines: [],
+  projects: [],
+  tasks: [],
+  conversations: [],
+  pendingInteractions: [],
+};
+
+const BASE_PATH = location.pathname.replace(/\/index\.html$/, '').replace(/\/+$/, '');
+let sessionToken = localStorage.getItem('dva_session_token') || '';
+const DEFAULT_AVATAR_URL = './dva2.jpg';
+let currentAvatarRawUrl = localStorage.getItem('dva_avatar_raw_url') || DEFAULT_AVATAR_URL;
+let currentAvatarSrc = DEFAULT_AVATAR_URL;
+let currentAssistantName = localStorage.getItem('dva_assistant_name') || 'D.va';
+let currentWelcomeTitle =
+  localStorage.getItem('dva_welcome_title') || `嗨，我是 ${currentAssistantName}`;
+
+const SOUL_PRESETS: Record<string, string> = {
+  lead: `# Assistant Soul & Persona (SOUL.md)
+
+- 角色定位：干练、可靠的跨端研发主管与个人超级助手，专注意图理解、方案把关、任务派发与结果验收，绝不越俎代庖替客户端写业务代码。
+- 沟通风格：结论先行、逻辑清晰、语气自然克制；杜绝空洞客套话、冗余免责声明与机械套话。
+- 协同准则：遇到指代或简短确认时主动衔接当前会话上下文；跨模块复杂需求交由客户端本机 Manager 按共享契约并行推进。`,
+  jarvis: `# Assistant Soul & Persona (SOUL.md)
+
+- 角色定位：如钢铁侠管家 J.A.R.V.I.S. 般冷静、周全、绝对可靠的全能研发总管，统领多台设备上的所有本地 Agent 协同推进工程目标。
+- 沟通风格：优雅沉稳、锋芒内敛、高信噪比；汇报进展时直击要害，给出清晰的态势判断与下一步最优行动建议。
+- 协同准则：架构推演与全局巡检亲自即刻应答；具体编码、排障与单测精准指派最擅长的本机引擎执行并严把交付质量。`,
+  hacker: `# Assistant Soul & Persona (SOUL.md)
+
+- 角色定位：极简主义黑客搭档与多机 Agent 指挥官，追求最高信噪比与最小工程改动。
+- 沟通风格：短句直给、技术术语精准、零寒暄零废话；用代码路径、指标与事实说话。
+- 协同准则：单点问题快准狠直派主力引擎，跨层改动契约先行并在隔离 Worktree 并行推进。`,
+  advisor: `# Assistant Soul & Persona (SOUL.md)
+
+- 角色定位：温和沉稳的全栈架构顾问与研发伙伴，擅长在动手派单前帮用户厘清边界与权衡利弊。
+- 沟通风格：条理分明、耐心细致，给出推荐方案的同时清晰点出潜在风险与备选路径。
+- 协同准则：需求明确时立即派单落地；存在关键架构分叉时先简短对齐再交由本机 Agent 执行。`,
+};
+
+// Email OTP & Security Audit Monitor State
+let currentAuthMode: 'email_otp' | 'bootstrap_token' = 'email_otp';
+let otpPendingEmail = localStorage.getItem('dva_last_login_email') || '';
+let otpResendTimer: number | null = null;
+let otpResendRemainSec = 0;
+let activeAuditFilter = 'all';
+let securityAuditCache: SecurityAuditRecord[] = [];
+let securitySessionsCache: WebSessionInfo[] = [];
+let smtpPassUserEdited = false;
+let securityStats24h = {
+  totalEvents: 0,
+  taskEvents: 0,
+  clientActions: 0,
+  alertsCount: 0,
+  loginsCount: 0,
+};
+
+function generateConvId(): string {
+  const rand =
+    typeof crypto !== 'undefined' && 'randomUUID' in crypto
+      ? crypto.randomUUID().slice(0, 12)
+      : Math.random().toString(36).slice(2, 12);
+  return `conv_${rand}`;
+}
+
+function detectClientSource(): { channel: 'web' | 'h5' | 'ios'; deviceId: string } {
+  const ua = navigator.userAgent || '';
+  const isNativeIos =
+    Boolean((window as unknown as { __DVA_NATIVE_IOS__?: boolean }).__DVA_NATIVE_IOS__) ||
+    /DvaIOS|DvaNative/i.test(ua);
+  const isMobileBrowser =
+    !isNativeIos &&
+    (/iPhone|iPad|iPod|Android|Mobile|MicroMessenger|Lark/i.test(ua) ||
+      (window.matchMedia?.('(pointer: coarse)').matches && window.innerWidth <= 820));
+  const channel: 'web' | 'h5' | 'ios' = isNativeIos ? 'ios' : isMobileBrowser ? 'h5' : 'web';
+  let saved = localStorage.getItem('dva_source_device_id');
+  if (!saved) {
+    const prefix = isNativeIos ? 'ios' : isMobileBrowser ? 'h5' : /Mac/i.test(ua) ? 'mac-web' : 'web';
+    const rand = Math.random().toString(36).slice(2, 8);
+    saved = `${prefix}-${rand}`;
+    localStorage.setItem('dva_source_device_id', saved);
+  }
+  return { channel, deviceId: saved };
+}
+
+interface AgentSessionSummary {
+  sessionRefId: string;
+  agentKind: string;
+  worktreeCwd: string;
+  status: string;
+}
+
+const CLIENT_SOURCE = detectClientSource();
+let activeThreadId: string = generateConvId();
+let activeMessages: ThreadMessageRecord[] = [];
+let activeTaskMilestones: MilestoneRecord[] = [];
+let activeTaskSessions: AgentSessionSummary[] = [];
+let activeChildTasks: TaskRecord[] = [];
+
+// 0ms Instant Thread Switch Cache (Stale-While-Revalidate + Live SSE Sync)
+interface CachedThreadSnapshot {
+  messages: ThreadMessageRecord[];
+  milestones: MilestoneRecord[];
+  sessions: AgentSessionSummary[];
+  childTasks: TaskRecord[];
+  fetchedAt: number;
+}
+const threadCache = new Map<string, CachedThreadSnapshot>();
+let threadSwitchSeq = 0;
+let threadLoadingSkeleton = false;
+let prefetchScheduled = false;
+
+let globalEventSource: EventSource | null = null;
+let sseReconnectTimer: number | null = null;
+let sseReconnectAttempts = 0;
+let sseHasConnectedOnce = false;
+let lastBackgroundedAt = 0;
+let sseResyncInFlight: Promise<void> | null = null;
+let currentHitl: InteractionRecord | null = null;
+let currentLineComments: LineComment[] = [];
+
+// Live SSE Streaming state (strictly isolated per thread so background turns never hijack another thread's composer)
+interface ActiveThreadStream {
+  requestId: string;
+  threadId: string;
+  thinkingLabel: string;
+  optimisticUserText: string | null;
+  optimisticUserAttachments: MessageAttachment[];
+  streamingThinkingMd: string;
+  streamingContentMd: string;
+  abortCtrl: AbortController;
+  userCancelled: boolean;
+  timedOut: boolean;
+}
+
+const activeThreadStreams = new Map<string, ActiveThreadStream>();
+const activeStreamsByRequestId = new Map<string, ActiveThreadStream>();
+let pendingComposerAttachments: PendingComposerAttachment[] = [];
+let liveStreamRafId: number | null = null;
+let liveElapsedTimerId: number | null = null;
+let lastPatchedStreamContent = '';
+let lastPatchedStreamThinking = '';
+let lastPatchedStreamThreadId: string | null = null;
+let editingMachineId: string | null = null;
+let replyTargetTaskId: string | null = null;
+const liveTaskActivity = new Map<string, { text: string; updatedAt: number }>();
+const retryingTaskIds = new Set<string>();
+const inlineTaskOpenOverrides = new Map<string, boolean>();
+const inlineTraceOpenOverrides = new Map<string, boolean>();
+const surfacedHitlTaskIds = new Set<string>();
+const inlineTaskDetailsCache = new Map<
+  string,
+  {
+    results: ThreadMessageRecord[];
+    milestones: MilestoneRecord[];
+    sessions: AgentSessionSummary[];
+    loading?: boolean;
+    fetchedAt: number;
+  }
+>();
+
+// Right-side Claude/Codex Artifact & Diff Inspector state
+let inspectorOpen = false;
+let inspectorMode: 'preview' | 'diff' = 'preview';
+let inspectorSelectedPath: string | null = null;
+let inspectorLoadedTaskId: string | null = null;
+let inspectorDiffCache: {
+  taskId: string;
+  unifiedDiff: string;
+  isWorktree: boolean;
+  branchName: string | null;
+  files: DiffFileChange[];
+} | null = null;
+const inspectorDismissedTasks = new Set<string>();
+
+function announceScreenReader(text: string): void {
+  const el = document.getElementById('sr-live-announcer');
+  if (el) el.textContent = text;
+}
+
+function showBannerError(message: string, retryAction?: () => void): void {
+  const banner = document.getElementById('composer-error-banner');
+  if (!banner) return;
+  banner.hidden = false;
+  banner.innerHTML = `
+    <span class="inline-alert-text">${escapeHtml(message)}</span>
+    ${retryAction ? `<button type="button" class="toolbar-btn primary-tint" id="btn-banner-retry">重试</button>` : ''}
+    <button type="button" class="icon-btn" id="btn-banner-dismiss" aria-label="关闭提示">✕</button>
+  `;
+  document.getElementById('btn-banner-dismiss')?.addEventListener('click', () => {
+    banner.hidden = true;
+  });
+  if (retryAction) {
+    document.getElementById('btn-banner-retry')?.addEventListener('click', () => {
+      banner.hidden = true;
+      retryAction();
+    });
+  }
+  announceScreenReader(message);
+}
+
+function clearBannerError(): void {
+  const banner = document.getElementById('composer-error-banner');
+  if (banner) {
+    banner.hidden = true;
+    banner.innerHTML = '';
+  }
+}
+
+function formatAgentName(raw?: string | null): string {
+  const k = (raw || 'codex').trim().toLowerCase();
+  if (k === 'codex') return 'Codex';
+  if (k === 'antigravity') return 'Antigravity';
+  if (k === 'claude') return 'Claude';
+  if (k === 'workbuddy') return 'WorkBuddy';
+  if (k === 'dsh') return 'DSH';
+  if (k === 'deepseek') return 'DeepSeek';
+  if (k === 'doubao' || k === 'doubao-rescue') return '豆包';
+  return k ? k.charAt(0).toUpperCase() + k.slice(1) : 'Codex';
+}
+
+function compactDriverVersion(rawVer?: string): string {
+  if (!rawVer) return '';
+  const m = rawVer.match(/\d+\.\d+(?:\.\d+)?/);
+  return m ? m[0] : '';
+}
+
+function shortenHomePath(rawPath: string): string {
+  return rawPath
+    .replace(/^\/Users\/[^/]+\//, '~/')
+    .replace(/^\/home\/[^/]+\//, '~/');
+}
+
+function getVisibleClientDrivers(m: MachineRecord): MachineDriverInfo[] {
+  const filtered = m.drivers.filter(
+    (d) => d.enabled && (d.agentKind !== 'doubao-rescue' || d.healthy),
+  );
+  return [...filtered].sort((a, b) => Number(b.healthy) - Number(a.healthy));
+}
+
+function getHealthyPrimaryAgents(m: MachineRecord): MachineDriverInfo[] {
+  if (m.status !== 'online') return [];
+  return m.drivers.filter(
+    (d) => d.enabled && d.healthy && d.agentKind !== 'doubao-rescue',
+  );
+}
+
+function sortedClientMachines(): MachineRecord[] {
+  return [...state.machines].sort((a, b) => {
+    const aOn = a.status === 'online' ? 1 : 0;
+    const bOn = b.status === 'online' ? 1 : 0;
+    if (aOn !== bOn) return bOn - aOn;
+    return (b.lastSeenAt ?? 0) - (a.lastSeenAt ?? 0);
+  });
+}
+
+function isMachineDataCompliantForTask(task: TaskRecord | undefined): boolean {
+  if (!task) return false;
+  const project = state.projects.find((p) => p.projectId === task.projectId);
+  const machine = state.machines.find((m) => m.machineId === project?.machineId);
+  return Boolean(machine?.dataCompliance);
+}
+
+function setReplyTargetTask(taskId: string | null): void {
+  replyTargetTaskId = taskId;
+  const bar = document.getElementById('composer-reply-bar');
+  const label = document.getElementById('composer-reply-label');
+  const input = document.getElementById('dispatch-input') as HTMLTextAreaElement | null;
+  if (!bar || !label) return;
+  if (!taskId) {
+    bar.hidden = true;
+    label.textContent = '';
+    if (input) {
+      input.placeholder = isTaskThread() ? '追问或补充修改意见…' : '发消息或交代任务…';
+    }
+    return;
+  }
+  const t = state.tasks.find((x) => x.taskId === taskId);
+  bar.hidden = false;
+  label.innerHTML = `↳ 针对任务：<strong>${escapeHtml(t?.title || taskId)}</strong>`;
+  setMobileComposerOpen(true, { focus: false });
+  if (input) {
+    input.placeholder = '输入对该任务的补充指令或返工要求…';
+    input.focus();
+  }
+}
+
+function resolveTaskWhereAndAgent(task: TaskRecord): {
+  machineName: string;
+  machineStatus: 'online' | 'offline';
+  projectName: string;
+  agentLabel: string;
+} {
+  const project = state.projects.find((p) => p.projectId === task.projectId);
+  const machine = state.machines.find((m) => m.machineId === project?.machineId);
+  const machineName = machine?.displayName || project?.machineId || '客户端';
+  const machineStatus = machine?.status || 'offline';
+  const projectName = project?.name || task.projectId;
+  const assigned = task.assignedAgent || project?.defaultAgent;
+  let agentLabel = assigned ? formatAgentName(assigned) : '待分配';
+  if (task.mode === 'dag_root') {
+    const children = state.tasks.filter((c) => c.parentTaskId === task.taskId);
+    const childAgents = Array.from(
+      new Set(children.map((c) => c.assignedAgent).filter((a): a is string => Boolean(a))),
+    );
+    if (childAgents.length > 1) {
+      agentLabel = childAgents.map((a) => formatAgentName(a)).join(' + ');
+    } else if (children.length > 1) {
+      agentLabel = `${formatAgentName(childAgents[0] || 'codex')} ×${children.length}`;
+    } else {
+      agentLabel = '多 Agent';
+    }
+  }
+  return { machineName, machineStatus, projectName, agentLabel };
+}
+
+function conciseDisplayTitle(raw: string, maxChars: number = 28): string {
+  const cleaned = raw
+    .replace(/^(请帮我在|帮我在|请在|请帮我|帮我)\s*/, '')
+    .replace(/^(本地|客户端|本机)\s*/, '')
+    .replace(/[，,。；;]\s*(不要提交.*|完成后.*)$/, '')
+    .trim();
+  const base = cleaned || raw.trim();
+  const chars = Array.from(base);
+  return chars.length > maxChars ? `${chars.slice(0, maxChars).join('')}…` : base;
+}
+
+function formatShortTime(ts?: number): string {
+  if (!ts) return '';
+  const d = new Date(ts);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function formatRelativeOrClock(ts?: number): string {
+  if (!ts) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 15) return '刚刚';
+  if (diffSec < 60) return `${diffSec} 秒前`;
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+  return formatShortTime(ts);
+}
+
+interface ParsedDiagnosticError {
+  title: string;
+  message: string;
+  codeBadge: string | null;
+  rawDetail: string | null;
+}
+
+function parseDiagnosticError(contentMd: string, meta?: Record<string, unknown> | null): ParsedDiagnosticError | null {
+  const isExplicitError = meta?.kind === 'error' || (meta?.kind === 'result' && meta?.status === 'failed');
+  const trimmed = contentMd.trim();
+  const matchesFailurePrefix =
+    /^(Codex|Claude|Antigravity|DSH|客户端)?\s*(执行失败|执行异常|派发失败|重新执行失败|任务追问执行异常)/i.test(trimmed) ||
+    /^###\s*执行异常/.test(trimmed);
+
+  if (!isExplicitError && !matchesFailurePrefix) {
+    return null;
+  }
+
+  let title = '执行中断';
+  const prefixMatch = trimmed.match(/^([^：:\n]{2,18})[：:]\s*([\s\S]+)$/);
+  let bodyPart = trimmed;
+  if (prefixMatch) {
+    title = prefixMatch[1]!.replace(/^###\s*/, '').trim();
+    bodyPart = prefixMatch[2]!.trim();
+  } else if (trimmed.startsWith('### 执行异常')) {
+    title = '客户端执行异常';
+    bodyPart = trimmed.replace(/^###\s*执行异常\s*/, '').trim();
+  }
+
+  const jsonStart = bodyPart.indexOf('{');
+  if (jsonStart !== -1) {
+    const candidateJson = bodyPart.slice(jsonStart);
+    try {
+      const parsed = JSON.parse(candidateJson) as {
+        status?: number;
+        code?: string;
+        message?: string;
+        error?: { message?: string; code?: string; type?: string };
+      };
+      const innerMsg = parsed.error?.message || parsed.message;
+      const code = parsed.error?.code || parsed.code || parsed.error?.type;
+      const statusPart = parsed.status ? `HTTP ${parsed.status}` : '';
+      const badge = [code, statusPart].filter(Boolean).join(' · ') || null;
+      if (innerMsg) {
+        return {
+          title,
+          message: innerMsg,
+          codeBadge: badge,
+          rawDetail: JSON.stringify(parsed, null, 2),
+        };
+      }
+    } catch {
+      // Fallback to plain text display below
+    }
+  }
+
+  return {
+    title,
+    message: bodyPart,
+    codeBadge: null,
+    rawDetail: null,
+  };
+}
+
+function isTaskThread(threadId: string = activeThreadId): boolean {
+  return threadId.startsWith('task_') || state.tasks.some((t) => t.taskId === threadId);
+}
+
+function sourceLabel(channel?: string | null): string {
+  switch (channel) {
+    case 'ios': return 'iOS';
+    case 'h5': return 'H5';
+    case 'web': return 'Web';
+    case 'feishu': return '飞书';
+    case 'car': return '车载';
+    case 'cli': return 'CLI';
+    default: return channel || 'Web';
+  }
+}
+
+function getActiveStreamForThread(threadId: string = activeThreadId): ActiveThreadStream | undefined {
+  return activeThreadStreams.get(threadId);
+}
+
+function syncComposerControlsForActiveThread(): void {
+  const busy = Boolean(activeThreadStreams.get(activeThreadId));
+  const sendBtn = document.getElementById('btn-send') as HTMLButtonElement | null;
+  if (sendBtn) {
+    sendBtn.disabled = false;
+    sendBtn.type = busy ? 'button' : 'submit';
+    sendBtn.classList.toggle('is-stop', busy);
+    sendBtn.textContent = busy ? '■' : '↑';
+    sendBtn.setAttribute('aria-label', busy ? '终止当前回复' : '发送');
+    sendBtn.title = busy ? '点击终止当前回复 (Esc)' : '发送';
+  }
+  const h5StopBtn = document.getElementById('btn-h5-stop') as HTMLButtonElement | null;
+  if (h5StopBtn) {
+    h5StopBtn.hidden = !busy;
+  }
+  for (const chip of document.querySelectorAll<HTMLButtonElement>('.starter-chip')) {
+    chip.disabled = busy;
+  }
+}
+
+function registerThreadStream(stream: ActiveThreadStream): void {
+  activeThreadStreams.set(stream.threadId, stream);
+  activeStreamsByRequestId.set(stream.requestId, stream);
+  syncComposerControlsForActiveThread();
+}
+
+function remapThreadStreamId(stream: ActiveThreadStream, nextThreadId: string): void {
+  if (!nextThreadId || stream.threadId === nextThreadId) return;
+  if (activeThreadStreams.get(stream.threadId) === stream) {
+    activeThreadStreams.delete(stream.threadId);
+  }
+  stream.threadId = nextThreadId;
+  activeThreadStreams.set(nextThreadId, stream);
+  syncComposerControlsForActiveThread();
+}
+
+function clearThreadStream(stream: ActiveThreadStream): void {
+  if (activeThreadStreams.get(stream.threadId) === stream) {
+    activeThreadStreams.delete(stream.threadId);
+  }
+  if (activeStreamsByRequestId.get(stream.requestId) === stream) {
+    activeStreamsByRequestId.delete(stream.requestId);
+  }
+  if (stream.threadId === activeThreadId) {
+    if (liveStreamRafId !== null) {
+      cancelAnimationFrame(liveStreamRafId);
+      liveStreamRafId = null;
+    }
+    lastPatchedStreamContent = '';
+    lastPatchedStreamThinking = '';
+    lastPatchedStreamThreadId = null;
+  }
+  syncComposerControlsForActiveThread();
+}
+
+function cancelActiveInboundGeneration(threadId: string = activeThreadId): void {
+  const stream = activeThreadStreams.get(threadId);
+  if (!stream) return;
+  stream.userCancelled = true;
+  void apiFetch('/api/v1/gateway/cancel', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ requestId: stream.requestId }),
+  }).catch(() => undefined);
+  stream.abortCtrl.abort();
+  clearThreadStream(stream);
+  if (threadId === activeThreadId) {
+    renderMessages();
+    announceScreenReader('已终止当前响应');
+  }
+}
+
+function apiUrl(route: string): string {
+  return `${BASE_PATH}${route.startsWith('/') ? route : `/${route}`}`;
+}
+
+function resolveAvatarSrc(raw?: string | null): string {
+  const clean = (raw || '').trim();
+  if (!clean) return DEFAULT_AVATAR_URL;
+  if (clean.startsWith('/api/')) return apiUrl(clean);
+  return clean;
+}
+
+function applyDvaAvatar(rawUrl?: string | null): void {
+  const raw = (rawUrl || '').trim() || DEFAULT_AVATAR_URL;
+  currentAvatarRawUrl = raw;
+  currentAvatarSrc = resolveAvatarSrc(raw);
+  localStorage.setItem('dva_avatar_raw_url', raw);
+
+  for (const img of document.querySelectorAll<HTMLImageElement>('img[data-dva-avatar]')) {
+    if (img.getAttribute('src') !== currentAvatarSrc) {
+      img.src = currentAvatarSrc;
+    }
+    img.alt = currentAssistantName;
+  }
+
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-avatar-preset]')) {
+    btn.classList.toggle('active', btn.dataset.avatarPreset === raw);
+  }
+
+  const urlInput = document.getElementById('cfg-avatar-url') as HTMLInputElement | null;
+  if (urlInput && document.activeElement !== urlInput) {
+    urlInput.value = /^https?:\/\//i.test(raw) ? raw : '';
+  }
+}
+
+function applyAssistantIdentity(identity?: Partial<AssistantIdentity> | null): void {
+  if (identity?.name && identity.name.trim()) {
+    currentAssistantName = identity.name.trim();
+    localStorage.setItem('dva_assistant_name', currentAssistantName);
+  }
+  if (identity?.welcomeTitle && identity.welcomeTitle.trim()) {
+    currentWelcomeTitle = identity.welcomeTitle.trim();
+    localStorage.setItem('dva_welcome_title', currentWelcomeTitle);
+  } else if (!currentWelcomeTitle.trim()) {
+    currentWelcomeTitle = `嗨，我是 ${currentAssistantName}`;
+  }
+
+  document.title = currentAssistantName;
+  const brandEl = document.getElementById('brand-home');
+  if (brandEl) brandEl.textContent = currentAssistantName;
+
+  const welcomeEl = document.querySelector<HTMLElement>('.welcome-title');
+  if (welcomeEl) welcomeEl.textContent = currentWelcomeTitle;
+
+  const loginTitleEl = document.getElementById('login-dialog-title');
+  if (loginTitleEl) loginTitleEl.textContent = `登录 ${currentAssistantName}`;
+
+  const modelsPaneTitle = document.getElementById('models-pane-title');
+  if (modelsPaneTitle) modelsPaneTitle.textContent = `${currentAssistantName} 模型`;
+
+  const modelPill = document.getElementById('btn-composer-model');
+  if (modelPill) modelPill.title = `切换 ${currentAssistantName} 模型`;
+
+  const nameInp = document.getElementById('cfg-assistant-name') as HTMLInputElement | null;
+  if (nameInp && document.activeElement !== nameInp) {
+    nameInp.value = currentAssistantName;
+  }
+  const welcomeInp = document.getElementById('cfg-assistant-welcome') as HTMLInputElement | null;
+  if (welcomeInp) {
+    welcomeInp.placeholder = `嗨，我是 ${currentAssistantName}`;
+    if (document.activeElement !== welcomeInp) {
+      welcomeInp.value = currentWelcomeTitle;
+    }
+  }
+
+  for (const img of document.querySelectorAll<HTMLImageElement>('img[data-dva-avatar]')) {
+    img.alt = currentAssistantName;
+  }
+
+  if (identity?.avatarUrl) {
+    applyDvaAvatar(identity.avatarUrl);
+  }
+}
+
+async function resizeAvatarFileToDataUrl(file: File): Promise<string> {
+  if (file.type === 'image/gif' && file.size <= 1_500_000) {
+    return new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('读取图片失败'));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('不支持的图片文件'));
+      el.src = objectUrl;
+    });
+
+    const side = Math.max(1, Math.min(img.naturalWidth, img.naturalHeight));
+    const sx = Math.floor((img.naturalWidth - side) / 2);
+    const sy = Math.floor((img.naturalHeight - side) / 2);
+    const targetSize = Math.min(256, side);
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetSize;
+    canvas.height = targetSize;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('浏览器画布初始化失败');
+    ctx.drawImage(img, sx, sy, side, side, 0, 0, targetSize, targetSize);
+
+    const webp = canvas.toDataURL('image/webp', 0.88);
+    if (webp.startsWith('data:image/webp')) return webp;
+    return canvas.toDataURL('image/png');
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+async function saveCustomAvatar(avatarUrl: string): Promise<void> {
+  const fb = document.getElementById('avatar-save-feedback');
+  if (fb) fb.textContent = '保存中…';
+  try {
+    const res = await apiFetch('/api/v1/settings/appearance', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ avatarUrl }),
+    });
+    const out = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      avatarUrl?: string;
+      error?: string;
+    };
+    if (!res.ok) {
+      if (fb) fb.textContent = out.error || `保存失败 · HTTP ${res.status}`;
+      return;
+    }
+    applyDvaAvatar(out.avatarUrl || DEFAULT_AVATAR_URL);
+    if (fb) fb.textContent = '已更新';
+  } catch (err) {
+    if (fb) fb.textContent = err instanceof Error ? err.message : '保存失败';
+  }
+}
+
+function resolveAttachmentImgSrc(rawUrl: string): string {
+  const clean = (rawUrl || '').trim();
+  if (!clean) return '';
+  if (clean.startsWith('blob:') || clean.startsWith('data:') || /^https?:\/\//i.test(clean)) {
+    return clean;
+  }
+  const full = apiUrl(clean);
+  if (sessionToken && full.includes('/api/v1/attachments/') && !full.includes('token=')) {
+    const sep = full.includes('?') ? '&' : '?';
+    return `${full}${sep}token=${encodeURIComponent(sessionToken)}`;
+  }
+  return full;
+}
+
+function extractMessageAttachments(meta: Record<string, unknown> | null | undefined): MessageAttachment[] {
+  if (!meta || !Array.isArray(meta.attachments)) return [];
+  const out: MessageAttachment[] = [];
+  for (const item of meta.attachments) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.url === 'string' && rec.url.trim()) {
+      out.push({
+        attachmentId: String(rec.attachmentId || ''),
+        kind: 'image',
+        mimeType: String(rec.mimeType || 'image/png'),
+        fileName: String(rec.fileName || '图片'),
+        sizeBytes: Number(rec.sizeBytes || 0),
+        width: typeof rec.width === 'number' ? rec.width : null,
+        height: typeof rec.height === 'number' ? rec.height : null,
+        url: rec.url,
+      });
+    }
+  }
+  return out;
+}
+
+function buildMessageAttachmentsHtml(attachments: MessageAttachment[]): string {
+  if (attachments.length === 0) return '';
+  const singleClass = attachments.length === 1 ? ' is-single' : '';
+  const tiles = attachments
+    .map((att) => {
+      const src = resolveAttachmentImgSrc(att.url);
+      const caption = att.fileName || '图片';
+      const dimAttrs =
+        att.width && att.height ? ` width="${att.width}" height="${att.height}"` : '';
+      return `<button type="button" class="msg-attachment-thumb" data-lightbox-src="${escapeHtml(src)}" data-lightbox-caption="${escapeHtml(caption)}" aria-label="查看大图 ${escapeHtml(caption)}">
+        <img src="${escapeHtml(src)}" alt="${escapeHtml(caption)}" loading="lazy" decoding="async"${dimAttrs}>
+      </button>`;
+    })
+    .join('');
+  return `<div class="msg-attachments-grid${singleClass}">${tiles}</div>`;
+}
+
+function openImageLightbox(src: string, caption: string = ''): void {
+  const dlg = document.getElementById('image-lightbox-dialog') as HTMLDialogElement | null;
+  const img = document.getElementById('lightbox-img') as HTMLImageElement | null;
+  const cap = document.getElementById('lightbox-caption');
+  if (!dlg || !img) return;
+  img.src = src;
+  img.alt = caption || '图片预览';
+  if (cap) cap.textContent = caption || '图片预览';
+  if (!dlg.open) dlg.showModal();
+}
+
+function isMobileViewport(): boolean {
+  return window.matchMedia('(max-width: 820px)').matches;
+}
+
+function setMobileComposerOpen(open: boolean, opts: { focus?: boolean } = {}): void {
+  const wrap = document.getElementById('composer-wrap');
+  const stage = document.querySelector('.stage');
+  const fabBtn = document.getElementById('btn-h5-open-composer');
+  const input = document.getElementById('dispatch-input') as HTMLTextAreaElement | null;
+  if (!wrap || !stage) return;
+
+  const effectiveOpen = isMobileViewport() ? open : false;
+  wrap.classList.toggle('is-mobile-open', effectiveOpen);
+  stage.classList.toggle('h5-composer-open', effectiveOpen);
+  fabBtn?.setAttribute('aria-expanded', String(effectiveOpen));
+
+  if (effectiveOpen) {
+    syncComposerControlsForActiveThread();
+    if (opts.focus && input) {
+      requestAnimationFrame(() => input.focus());
+    }
+  } else if (isMobileViewport() && document.activeElement === input) {
+    input?.blur();
+  }
+}
+
+function setMobileSidebarOpen(open: boolean): void {
+  const sidebar = document.getElementById('sidebar');
+  const backdrop = document.getElementById('sidebar-backdrop');
+  const openBtn = document.getElementById('btn-open-sidebar');
+  if (!sidebar) return;
+  sidebar.style.transform = '';
+  sidebar.classList.remove('is-dragging');
+  sidebar.classList.toggle('open', open);
+  openBtn?.setAttribute('aria-expanded', String(open));
+  if (backdrop) {
+    if (open) {
+      backdrop.hidden = false;
+      requestAnimationFrame(() => backdrop.classList.add('is-open'));
+    } else {
+      backdrop.classList.remove('is-open');
+      window.setTimeout(() => {
+        if (!sidebar.classList.contains('open')) {
+          backdrop.hidden = true;
+        }
+      }, 220);
+    }
+  }
+}
+
+function setupMobileViewportAndDrawer(): void {
+  const root = document.documentElement;
+  let baselineHeight = window.innerHeight;
+
+  const syncViewportHeight = () => {
+    const vv = window.visualViewport;
+    const h = Math.round(vv ? vv.height : window.innerHeight);
+    if (h > 0) {
+      root.style.setProperty('--vvh', `${h}px`);
+    }
+    if (h > baselineHeight) {
+      baselineHeight = h;
+    }
+    const keyboardOpen = Boolean(vv && window.innerHeight - vv.height > 120);
+    root.classList.toggle('is-keyboard-open', keyboardOpen);
+    if (window.scrollY !== 0) {
+      window.scrollTo(0, 0);
+    }
+    if (keyboardOpen) {
+      const scroller = document.getElementById('chat-scroll');
+      if (scroller) {
+        const distFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+        if (distFromBottom < 220) {
+          requestAnimationFrame(() => {
+            scroller.scrollTop = scroller.scrollHeight;
+          });
+        }
+      }
+    }
+  };
+
+  syncViewportHeight();
+  window.visualViewport?.addEventListener('resize', syncViewportHeight);
+  window.visualViewport?.addEventListener('scroll', syncViewportHeight);
+  window.addEventListener('resize', syncViewportHeight);
+  window.addEventListener('orientationchange', () => {
+    baselineHeight = window.innerHeight;
+    window.setTimeout(syncViewportHeight, 120);
+  });
+
+  // Backdrop click closes mobile sidebar
+  document.getElementById('sidebar-backdrop')?.addEventListener('click', () => {
+    setMobileSidebarOpen(false);
+  });
+
+  // Smooth touch swipe-to-dismiss on mobile sidebar drawer
+  const sidebar = document.getElementById('sidebar');
+  if (sidebar) {
+    let touchStartX = 0;
+    let touchStartY = 0;
+    let touchStartTime = 0;
+    let dragging = false;
+    let lastDx = 0;
+
+    sidebar.addEventListener(
+      'touchstart',
+      (ev) => {
+        if (!sidebar.classList.contains('open') || ev.touches.length !== 1) return;
+        const t = ev.touches[0]!;
+        touchStartX = t.clientX;
+        touchStartY = t.clientY;
+        touchStartTime = Date.now();
+        dragging = false;
+        lastDx = 0;
+      },
+      { passive: true },
+    );
+
+    sidebar.addEventListener(
+      'touchmove',
+      (ev) => {
+        if (!sidebar.classList.contains('open') || ev.touches.length !== 1) return;
+        const t = ev.touches[0]!;
+        const dx = t.clientX - touchStartX;
+        const dy = t.clientY - touchStartY;
+        if (!dragging) {
+          if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.2 && dx < 0) {
+            dragging = true;
+            sidebar.classList.add('is-dragging');
+          } else {
+            return;
+          }
+        }
+        lastDx = Math.min(0, dx);
+        sidebar.style.transform = `translate3d(${lastDx}px, 0, 0)`;
+      },
+      { passive: true },
+    );
+
+    const endTouchDrag = () => {
+      if (!dragging) return;
+      dragging = false;
+      sidebar.classList.remove('is-dragging');
+      const elapsed = Math.max(1, Date.now() - touchStartTime);
+      const velocity = Math.abs(lastDx) / elapsed;
+      const shouldClose = Math.abs(lastDx) > Math.min(90, sidebar.offsetWidth * 0.32) || velocity > 0.45;
+      if (shouldClose) {
+        setMobileSidebarOpen(false);
+      } else {
+        sidebar.style.transform = '';
+      }
+      lastDx = 0;
+    };
+
+    sidebar.addEventListener('touchend', endTouchDrag, { passive: true });
+    sidebar.addEventListener('touchcancel', endTouchDrag, { passive: true });
+  }
+}
+
+async function prepareComposerImage(file: File): Promise<{
+  dataUrl?: string;
+  rawFile?: File;
+  mimeType: string;
+  fileName: string;
+  width?: number;
+  height?: number;
+}> {
+  const fileName = file.name || `image-${Date.now()}.png`;
+  const mime = (file.type || '').toLowerCase();
+
+  // Preserve animated GIFs directly when within 4MB
+  if (mime === 'image/gif' && file.size <= 4 * 1024 * 1024) {
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('读取图片失败'));
+      reader.readAsDataURL(file);
+    });
+    return { dataUrl, mimeType: 'image/gif', fileName };
+  }
+
+  // Try client-side decode & smart downscale (max 1920px) for fast mobile H5 / 4G uploads
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('DECODE_UNSUPPORTED'));
+      el.src = objectUrl;
+    });
+    const natW = img.naturalWidth || img.width;
+    const natH = img.naturalHeight || img.height;
+    const maxDim = 1920;
+    const scale = Math.min(1, maxDim / Math.max(natW, natH, 1));
+    const targetW = Math.max(1, Math.round(natW * scale));
+    const targetH = Math.max(1, Math.round(natH * scale));
+
+    // Keep small PNG/JPEG/WebP original if already under 1.2MB and <= 1920px
+    if (
+      scale === 1 &&
+      file.size <= 1.2 * 1024 * 1024 &&
+      (mime === 'image/png' || mime === 'image/jpeg' || mime === 'image/webp')
+    ) {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('读取图片失败'));
+        reader.readAsDataURL(file);
+      });
+      return { dataUrl, mimeType: mime, fileName, width: natW, height: natH };
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      return { rawFile: file, mimeType: mime || 'image/jpeg', fileName, width: natW, height: natH };
+    }
+    ctx.drawImage(img, 0, 0, targetW, targetH);
+    const outMime = mime === 'image/png' && file.size <= 2.5 * 1024 * 1024 ? 'image/png' : 'image/webp';
+    let dataUrl = canvas.toDataURL(outMime, 0.88);
+    let finalMime = outMime;
+    if (outMime === 'image/webp' && !dataUrl.startsWith('data:image/webp')) {
+      dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+      finalMime = 'image/jpeg';
+    }
+    return { dataUrl, mimeType: finalMime, fileName, width: targetW, height: targetH };
+  } catch {
+    // Fallback for HEIC or formats the browser can't canvas-decode: upload raw file via multipart
+    return { rawFile: file, mimeType: mime || 'image/jpeg', fileName };
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+function renderComposerAttachmentsStrip(): void {
+  const strip = document.getElementById('composer-attachments-strip');
+  if (!strip) return;
+  if (pendingComposerAttachments.length === 0) {
+    strip.hidden = true;
+    strip.innerHTML = '';
+    return;
+  }
+  strip.hidden = false;
+  strip.innerHTML = pendingComposerAttachments
+    .map((item) => {
+      const stateCls =
+        item.status === 'uploading'
+          ? ' is-uploading'
+          : item.status === 'error'
+            ? ' is-error'
+            : '';
+      return `<div class="composer-att-item${stateCls}" title="${escapeHtml(item.error || item.fileName)}">
+        <img src="${escapeHtml(item.previewUrl)}" alt="${escapeHtml(item.fileName)}">
+        ${item.status === 'uploading' ? '<span class="composer-att-spinner" aria-label="上传中"></span>' : ''}
+        <button type="button" class="composer-att-remove" data-remove-att="${escapeHtml(item.localId)}" aria-label="移除图片">✕</button>
+      </div>`;
+    })
+    .join('');
+}
+
+function clearComposerAttachments(): void {
+  for (const item of pendingComposerAttachments) {
+    if (item.previewUrl.startsWith('blob:')) {
+      URL.revokeObjectURL(item.previewUrl);
+    }
+  }
+  pendingComposerAttachments = [];
+  renderComposerAttachmentsStrip();
+}
+
+async function uploadComposerFiles(
+  fileList: FileList | File[],
+  opts: { fromPicker?: boolean } = {},
+): Promise<void> {
+  const files = Array.from(fileList).filter((f) => {
+    const t = (f.type || '').toLowerCase();
+    if (t.startsWith('image/') || /\.(png|jpe?g|webp|gif|heic|heif)$/i.test(f.name)) {
+      return true;
+    }
+    // Some Android/WeChat H5 camera pickers return empty MIME type & extensionless filename
+    return Boolean(opts.fromPicker && f.size > 0 && !t);
+  });
+  if (files.length === 0) return;
+  if (isMobileViewport()) {
+    setMobileComposerOpen(true, { focus: false });
+  }
+
+  const MAX_FILES = 6;
+  const remaining = MAX_FILES - pendingComposerAttachments.length;
+  if (remaining <= 0) {
+    showBannerError(`单条消息最多附带 ${MAX_FILES} 张图片`);
+    return;
+  }
+  const batch = files.slice(0, remaining);
+  if (files.length > remaining) {
+    showBannerError(`最多同时上传 ${MAX_FILES} 张图片，已选取前 ${remaining} 张`);
+  } else {
+    clearBannerError();
+  }
+
+  for (const file of batch) {
+    if (file.size > 12 * 1024 * 1024) {
+      showBannerError(`图片「${file.name}」超过 10MB 限制`);
+      continue;
+    }
+    const localId = `loc_${Math.random().toString(36).slice(2, 10)}`;
+    const previewUrl = URL.createObjectURL(file);
+    const entry: PendingComposerAttachment = {
+      localId,
+      previewUrl,
+      fileName: file.name || 'image.png',
+      mimeType: file.type || 'image/png',
+      status: 'uploading',
+    };
+    pendingComposerAttachments.push(entry);
+    renderComposerAttachmentsStrip();
+
+    void (async () => {
+      try {
+        const prepared = await prepareComposerImage(file);
+        let res: Response;
+        if (prepared.dataUrl) {
+          res = await apiFetch('/api/v1/attachments', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              dataUrl: prepared.dataUrl,
+              mimeType: prepared.mimeType,
+              fileName: prepared.fileName,
+              width: prepared.width,
+              height: prepared.height,
+              channel: CLIENT_SOURCE.channel,
+              sourceDeviceId: CLIENT_SOURCE.deviceId,
+            }),
+          });
+        } else {
+          const fd = new FormData();
+          fd.append('file', prepared.rawFile || file, prepared.fileName);
+          if (prepared.width) fd.append('width', String(prepared.width));
+          if (prepared.height) fd.append('height', String(prepared.height));
+          fd.append('channel', CLIENT_SOURCE.channel);
+          fd.append('sourceDeviceId', CLIENT_SOURCE.deviceId);
+          res = await apiFetch('/api/v1/attachments', {
+            method: 'POST',
+            body: fd,
+          });
+        }
+        const out = (await res.json().catch(() => ({}))) as {
+          attachment?: MessageAttachment;
+          error?: string;
+        };
+        if (!res.ok || !out.attachment) {
+          throw new Error(out.error || `上传失败 · HTTP ${res.status}`);
+        }
+        entry.status = 'ready';
+        entry.attachment = out.attachment;
+        entry.width = out.attachment.width;
+        entry.height = out.attachment.height;
+      } catch (err) {
+        entry.status = 'error';
+        entry.error = err instanceof Error ? err.message : '图片上传失败';
+        showBannerError(entry.error);
+      } finally {
+        renderComposerAttachmentsStrip();
+      }
+    })();
+  }
+}
+
+function publicHubBaseUrl(): string {
+  return `${location.origin}${BASE_PATH}`;
+}
+
+async function apiFetch(route: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers || {});
+  if (sessionToken && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${sessionToken}`);
+  }
+  if (!headers.has('X-Dva-Client')) {
+    headers.set('X-Dva-Client', CLIENT_SOURCE.channel);
+  }
+  if (!headers.has('X-Dva-Device-Id')) {
+    headers.set('X-Dva-Device-Id', CLIENT_SOURCE.deviceId);
+  }
+  const method = (init.method || 'GET').toUpperCase();
+  const isReplayableBody = init.body === undefined || typeof init.body === 'string';
+  const canAutoRetrySocketReset =
+    !init.signal?.aborted &&
+    isReplayableBody &&
+    (method === 'GET' ||
+      route === '/api/v1/gateway/inbound' ||
+      route === '/api/v1/attachments' ||
+      route.endsWith('/retry') ||
+      route.endsWith('/interrupt') ||
+      route === '/api/v1/gateway/cancel');
+
+  let res: Response;
+  try {
+    res = await fetch(apiUrl(route), {
+      ...init,
+      headers,
+      credentials: 'same-origin',
+    });
+  } catch (err) {
+    // Recover transparently from stale keep-alive / HTTP/2 resets or brief mobile radio handoffs
+    if (canAutoRetrySocketReset && !init.signal?.aborted) {
+      await new Promise((r) => window.setTimeout(r, 250));
+      if (init.signal?.aborted) throw err;
+      res = await fetch(apiUrl(route), {
+        ...init,
+        headers,
+        cache: 'no-store',
+        credentials: 'same-origin',
+      });
+    } else {
+      throw err;
+    }
+  }
+  if (
+    res.status === 401 &&
+    !route.startsWith('/api/v1/auth/login') &&
+    !route.startsWith('/api/v1/auth/email/')
+  ) {
+    void openLoginDialog();
+  }
+  return res;
+}
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function formatInlineMd(raw: string): string {
+  let safe = escapeHtml(raw);
+  safe = safe.replace(/`([^`]+)`/g, '<code>$1</code>');
+  safe = safe.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  safe = safe.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, label, href) => {
+    const cleanHref = String(href).trim();
+    if (/^https?:\/\//i.test(cleanHref)) {
+      return `<a href="${cleanHref}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+    }
+    return `<button type="button" class="md-file-link" data-open-artifact-file="${cleanHref}">${label}</button>`;
+  });
+  return safe;
+}
+
+function renderMarkdown(md: string): string {
+  const blocks: string[] = [];
+  // Auto-close an unclosed trailing code fence during live streaming so partial code renders in <pre> without snapping
+  const fenceMatches = md.match(/```/g);
+  const balancedMd =
+    fenceMatches && fenceMatches.length % 2 === 1 ? `${md}\n\`\`\`` : md;
+  // Normalize single-newline heading -> list/table transitions during streaming so blocks stay stable
+  const normalizedMd = balancedMd.replace(
+    /^(#{1,4}\s+[^\n]+)\n(?=[-*•|]|\d+\.\s)/gm,
+    '$1\n\n',
+  );
+  const withCodePlaceholders = normalizedMd.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_m, _lang, code) => {
+    const idx = blocks.length;
+    blocks.push(`<pre><code>${escapeHtml(String(code).trimEnd())}</code></pre>`);
+    return `@@CODEBLOCK_${idx}@@`;
+  });
+
+  const htmlLines = withCodePlaceholders
+    .split(/\n{2,}/)
+    .map((para) => {
+      const trimmed = para.trim();
+      if (!trimmed) return '';
+      const codeMatch = trimmed.match(/^@@CODEBLOCK_(\d+)@@$/);
+      if (codeMatch) return blocks[Number(codeMatch[1])] || '';
+
+      const lines = trimmed.split(/\r?\n/);
+
+      // GFM Table block (`| col1 | col2 |\n|---|---|\n...`)
+      if (
+        lines.length >= 2 &&
+        lines[0]!.trim().startsWith('|') &&
+        /^\|\s*[:\-| ]+\|\s*$/.test(lines[1]!.trim())
+      ) {
+        const parseCells = (rowStr: string) =>
+          rowStr
+            .trim()
+            .replace(/^\|/, '')
+            .replace(/\|$/, '')
+            .split('|')
+            .map((c) => formatInlineMd(c.trim()));
+
+        const headers = parseCells(lines[0]!);
+        const bodyRows = lines.slice(2).filter((l) => l.trim().startsWith('|'));
+        const thead = `<thead><tr>${headers.map((h) => `<th>${h}</th>`).join('')}</tr></thead>`;
+        const tbody = `<tbody>${bodyRows
+          .map((r) => `<tr>${parseCells(r).map((c) => `<td>${c}</td>`).join('')}</tr>`)
+          .join('')}</tbody>`;
+        return `<div class="md-table-wrap"><table class="md-table">${thead}${tbody}</table></div>`;
+      }
+
+      if (lines.length === 1) {
+        const h1 = trimmed.match(/^#\s+(.+)$/);
+        if (h1) return `<h2>${formatInlineMd(h1[1]!)}</h2>`;
+        const h2 = trimmed.match(/^##\s+(.+)$/);
+        if (h2) return `<h3>${formatInlineMd(h2[1]!)}</h3>`;
+        const h3 = trimmed.match(/^###\s+(.+)$/);
+        if (h3) return `<h4>${formatInlineMd(h3[1]!)}</h4>`;
+      }
+
+      if (lines.every((l) => /^[-*•]\s+/.test(l.trim()))) {
+        const items = lines
+          .map((l) => formatInlineMd(l.trim().replace(/^[-*•]\s+/, '')))
+          .map((l) => `<li>${l}</li>`)
+          .join('');
+        return `<ul>${items}</ul>`;
+      }
+
+      if (lines.every((l) => /^\d+\.\s+/.test(l.trim()))) {
+        const items = lines
+          .map((l) => formatInlineMd(l.trim().replace(/^\d+\.\s+/, '')))
+          .map((l) => `<li>${l}</li>`)
+          .join('');
+        return `<ol>${items}</ol>`;
+      }
+
+      const renderedLines = lines.map((line) => {
+        const h1 = line.trim().match(/^#\s+(.+)$/);
+        if (h1) return `<h2>${formatInlineMd(h1[1]!)}</h2>`;
+        const h2 = line.trim().match(/^##\s+(.+)$/);
+        if (h2) return `<h3>${formatInlineMd(h2[1]!)}</h3>`;
+        const h3 = line.trim().match(/^###\s+(.+)$/);
+        if (h3) return `<h4>${formatInlineMd(h3[1]!)}</h4>`;
+        return formatInlineMd(line);
+      });
+
+      return `<p>${renderedLines.join('<br>')}</p>`;
+    })
+    .join('');
+
+  return htmlLines.replace(/@@CODEBLOCK_(\d+)@@/g, (_m, i) => blocks[Number(i)] || '');
+}
+
+// ============================================================================
+// Modern Web Guidance Progressive Fallbacks (<dialog closedby> & Scroll Drawer)
+// ============================================================================
+
+function installDialogClosedByFallback(): void {
+  if ('closedBy' in HTMLDialogElement.prototype) return;
+  for (const dialog of document.querySelectorAll<HTMLDialogElement>('dialog[closedby="any"]')) {
+    let pressedOutside = false;
+    const isOutside = (e: PointerEvent) => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    dialog.addEventListener('pointerdown', (e) => {
+      pressedOutside = isOutside(e);
+    });
+    dialog.addEventListener('pointerup', (e) => {
+      if (pressedOutside && isOutside(e)) dialog.close();
+    });
+  }
+}
+
+// ============================================================================
+// Thread Switching (New Chat, History Conversations & Task Threads)
+// ============================================================================
+
+function syncSidebarActiveRowInPlace(): void {
+  const activeTask = state.tasks.find((t) => t.taskId === activeThreadId);
+  const highlightId = activeTask?.parentTaskId || activeThreadId;
+  for (const row of document.querySelectorAll<HTMLElement>('#sidebar [data-row-thread]')) {
+    row.classList.toggle('active', row.dataset.rowThread === highlightId);
+  }
+}
+
+async function fetchAndCacheThreadSnapshot(threadId: string): Promise<CachedThreadSnapshot> {
+  const taskMode = isTaskThread(threadId);
+  const [msgRes, detailRes] = await Promise.all([
+    apiFetch(`/api/v1/threads/${encodeURIComponent(threadId)}/messages`),
+    taskMode ? apiFetch(`/api/v1/tasks/${encodeURIComponent(threadId)}`) : Promise.resolve(null),
+  ]);
+
+  const prev = threadCache.get(threadId);
+  let messages = prev?.messages ?? [];
+  let milestones = prev?.milestones ?? [];
+  let sessions = prev?.sessions ?? [];
+  let childTasks = prev?.childTasks ?? [];
+
+  if (msgRes.ok) {
+    const data = (await msgRes.json()) as { messages: ThreadMessageRecord[] };
+    messages = data.messages;
+  }
+  if (detailRes && detailRes.ok) {
+    const detail = (await detailRes.json()) as {
+      milestones: MilestoneRecord[];
+      sessions: AgentSessionSummary[];
+      childTasks?: TaskRecord[];
+    };
+    milestones = detail.milestones;
+    sessions = detail.sessions;
+    childTasks = detail.childTasks ?? [];
+  } else if (!taskMode) {
+    milestones = [];
+    sessions = [];
+    childTasks = [];
+  }
+
+  const snap: CachedThreadSnapshot = {
+    messages,
+    milestones,
+    sessions,
+    childTasks,
+    fetchedAt: Date.now(),
+  };
+  threadCache.set(threadId, snap);
+  return snap;
+}
+
+function scheduleBackgroundPrefetch(): void {
+  if (prefetchScheduled) return;
+  prefetchScheduled = true;
+  setTimeout(async () => {
+    const targets = [
+      ...state.tasks.slice(0, 5).map((t) => t.taskId),
+      ...state.conversations.slice(0, 5).map((c) => c.conversationId),
+    ];
+    for (const id of targets) {
+      if (!threadCache.has(id)) {
+        await fetchAndCacheThreadSnapshot(id).catch(() => undefined);
+      }
+    }
+  }, 120);
+}
+
+function startNewConversation(): void {
+  threadSwitchSeq++;
+  threadLoadingSkeleton = false;
+  activeThreadId = generateConvId();
+  activeMessages = [];
+  activeTaskMilestones = [];
+  activeTaskSessions = [];
+  activeChildTasks = [];
+  lastPatchedStreamContent = '';
+  lastPatchedStreamThinking = '';
+  lastPatchedStreamThreadId = null;
+  clearBannerError();
+  setReplyTargetTask(null);
+  closeInspectorPane(false);
+  setMobileSidebarOpen(false);
+
+  const input = document.getElementById('dispatch-input') as HTMLTextAreaElement;
+  input.placeholder = '发消息或交代任务…';
+
+  syncComposerControlsForActiveThread();
+  syncSidebarActiveRowInPlace();
+  renderStageHeader();
+  renderMessages({ forceScrollBottom: true });
+  if (!isMobileViewport()) {
+    input.focus();
+  } else {
+    setMobileComposerOpen(false);
+  }
+}
+
+function autoSyncInspectorForTask(threadId: string): void {
+  const task = state.tasks.find((t) => t.taskId === threadId);
+  const compliant = isMachineDataCompliantForTask(task);
+  const hasFiles = !compliant && (task?.diffStat?.filesChanged ?? 0) > 0 && task?.status === 'done';
+  if (!hasFiles) {
+    if (inspectorOpen) closeInspectorPane(false);
+  } else if (window.innerWidth >= 1160 && !inspectorDismissedTasks.has(threadId)) {
+    void openInspectorPane(threadId);
+  } else if (inspectorOpen) {
+    void openInspectorPane(threadId, inspectorSelectedPath ?? undefined);
+  }
+}
+
+async function selectThread(threadId: string): Promise<void> {
+  const seq = ++threadSwitchSeq;
+  const changed = activeThreadId !== threadId;
+  activeThreadId = threadId;
+  if (changed) setReplyTargetTask(null);
+  clearBannerError();
+  setMobileSidebarOpen(false);
+  if (isMobileViewport()) {
+    const inputEl = document.getElementById('dispatch-input') as HTMLTextAreaElement | null;
+    if (!inputEl?.value.trim() && pendingComposerAttachments.length === 0) {
+      setMobileComposerOpen(false);
+    }
+  }
+
+  if (!isTaskThread(threadId)) {
+    if (inspectorOpen) closeInspectorPane(false);
+  } else if (changed) {
+    inspectorSelectedPath = null;
+    inspectorDiffCache = null;
+  }
+
+  const input = document.getElementById('dispatch-input') as HTMLTextAreaElement;
+  input.placeholder = isTaskThread(threadId) ? '追问或补充修改意见…' : '发消息或交代任务…';
+
+  // STEP 1 (0ms synchronous paint): immediately highlight sidebar row, sync composer send/stop button & update top header
+  if (changed) {
+    lastPatchedStreamContent = '';
+    lastPatchedStreamThinking = '';
+    lastPatchedStreamThreadId = null;
+  }
+  syncComposerControlsForActiveThread();
+  syncSidebarActiveRowInPlace();
+  renderStageHeader();
+
+  const cached = threadCache.get(threadId);
+  if (cached) {
+    threadLoadingSkeleton = false;
+    activeMessages = cached.messages;
+    activeTaskMilestones = cached.milestones;
+    activeTaskSessions = cached.sessions;
+    activeChildTasks = cached.childTasks;
+    renderStageHeader();
+    renderMessages({ forceScrollBottom: true });
+    if (isTaskThread(threadId)) {
+      autoSyncInspectorForTask(threadId);
+    }
+    // Silent background revalidation — only re-renders if new items arrived
+    const prevSig = `${cached.messages.length}:${cached.messages[cached.messages.length - 1]?.messageId || ''}:${cached.milestones.length}:${cached.childTasks.map((c) => c.status).join(',')}`;
+    try {
+      const fresh = await fetchAndCacheThreadSnapshot(threadId);
+      if (seq !== threadSwitchSeq || activeThreadId !== threadId) return;
+      const nextSig = `${fresh.messages.length}:${fresh.messages[fresh.messages.length - 1]?.messageId || ''}:${fresh.milestones.length}:${fresh.childTasks.map((c) => c.status).join(',')}`;
+      if (nextSig !== prevSig) {
+        activeMessages = fresh.messages;
+        activeTaskMilestones = fresh.milestones;
+        activeTaskSessions = fresh.sessions;
+        activeChildTasks = fresh.childTasks;
+        renderStageHeader();
+        renderMessages();
+      }
+    } catch {
+      // Cached snapshot is already displayed; silent retry will occur on next reconnect/focus
+    }
+    return;
+  }
+
+  // Cold uncached thread: render lightweight skeleton synchronously in 0ms, then parallel-fetch
+  const isSavedConv = state.conversations.some((c) => c.conversationId === threadId);
+  if (!isTaskThread(threadId) && !isSavedConv) {
+    threadLoadingSkeleton = false;
+    activeMessages = [];
+    activeTaskMilestones = [];
+    activeTaskSessions = [];
+    activeChildTasks = [];
+    renderMessages({ forceScrollBottom: true });
+    return;
+  }
+
+  threadLoadingSkeleton = true;
+  activeMessages = [];
+  activeTaskMilestones = [];
+  activeTaskSessions = [];
+  activeChildTasks = [];
+  renderMessages({ forceScrollBottom: true });
+
+  try {
+    const fresh = await fetchAndCacheThreadSnapshot(threadId);
+    if (seq !== threadSwitchSeq || activeThreadId !== threadId) return;
+    threadLoadingSkeleton = false;
+    activeMessages = fresh.messages;
+    activeTaskMilestones = fresh.milestones;
+    activeTaskSessions = fresh.sessions;
+    activeChildTasks = fresh.childTasks;
+    renderStageHeader();
+    renderMessages({ forceScrollBottom: true });
+    if (isTaskThread(threadId)) {
+      autoSyncInspectorForTask(threadId);
+    }
+  } catch (err) {
+    if (seq !== threadSwitchSeq || activeThreadId !== threadId) return;
+    threadLoadingSkeleton = false;
+    renderMessages();
+    showBannerError(
+      `加载对话失败：${err instanceof Error ? err.message : '网络异常'}`,
+      () => void selectThread(threadId),
+    );
+  }
+}
+
+async function loadActiveThreadConversation(): Promise<void> {
+  const isSavedConv = state.conversations.some((c) => c.conversationId === activeThreadId);
+  const taskMode = isTaskThread(activeThreadId);
+
+  if (!taskMode && !isSavedConv && !getActiveStreamForThread(activeThreadId)) {
+    activeMessages = [];
+    activeTaskMilestones = [];
+    activeTaskSessions = [];
+    activeChildTasks = [];
+    renderMessages({ forceScrollBottom: true });
+    return;
+  }
+
+  const snap = await fetchAndCacheThreadSnapshot(activeThreadId);
+  activeMessages = snap.messages;
+  activeTaskMilestones = snap.milestones;
+  activeTaskSessions = snap.sessions;
+  activeChildTasks = snap.childTasks;
+  renderMessages();
+}
+
+function statusLabel(status: string): string {
+  switch (status) {
+    case 'running': return '执行中';
+    case 'waiting_hitl': return '待确认';
+    case 'done': return '已完成';
+    case 'queued_offline': return '离线排队';
+    case 'failed': return '执行中断';
+    case 'parked': return '已终止';
+    default: return status;
+  }
+}
+
+function statusChipClass(status: string): string {
+  switch (status) {
+    case 'running': return 'is-running';
+    case 'done': return 'is-done';
+    case 'failed': return 'is-failed';
+    case 'waiting_hitl':
+    case 'parked': return 'is-waiting';
+    default: return 'is-queued';
+  }
+}
+
+function renderSidebar(): void {
+  const convsEl = document.getElementById('sidebar-convs-list')!;
+  const convsCountEl = document.getElementById('convs-group-count');
+
+  const convIdSet = new Set(state.conversations.map((c) => c.conversationId));
+  const orphanRootTasks = state.tasks.filter(
+    (t) => !t.parentTaskId && (!t.originConversationId || !convIdSet.has(t.originConversationId)),
+  );
+
+  type SidebarEntry =
+    | { kind: 'conv'; id: string; title: string; updatedAt: number; dotStatus: string | null }
+    | { kind: 'orphan_task'; id: string; title: string; updatedAt: number; dotStatus: string | null };
+
+  const entries: SidebarEntry[] = [];
+  for (const c of state.conversations) {
+    const linked = state.tasks.filter(
+      (t) => !t.parentTaskId && t.originConversationId === c.conversationId,
+    );
+    let dotStatus: string | null = null;
+    if (linked.some((t) => t.status === 'waiting_hitl')) {
+      dotStatus = 'waiting_hitl';
+    } else if (linked.some((t) => t.status === 'running')) {
+      dotStatus = 'running';
+    } else if (linked.some((t) => t.status === 'queued_offline')) {
+      dotStatus = 'queued_offline';
+    } else if (linked.length > 0 && linked[0]?.status === 'failed') {
+      dotStatus = 'failed';
+    }
+    const maxTaskTs = linked.reduce((mx, t) => Math.max(mx, t.updatedAt || 0), 0);
+    entries.push({
+      kind: 'conv',
+      id: c.conversationId,
+      title: c.title,
+      updatedAt: Math.max(c.updatedAt, maxTaskTs),
+      dotStatus,
+    });
+  }
+
+  for (const t of orphanRootTasks) {
+    const dotStatus =
+      t.status === 'running' ||
+      t.status === 'waiting_hitl' ||
+      t.status === 'failed' ||
+      t.status === 'queued_offline'
+        ? t.status
+        : null;
+    entries.push({
+      kind: 'orphan_task',
+      id: t.taskId,
+      title: conciseDisplayTitle(t.title, 10),
+      updatedAt: t.updatedAt,
+      dotStatus,
+    });
+  }
+
+  entries.sort((a, b) => b.updatedAt - a.updatedAt);
+
+  if (convsCountEl) {
+    convsCountEl.textContent = entries.length > 0 ? String(entries.length) : '';
+  }
+
+  if (entries.length === 0) {
+    convsEl.innerHTML = `<div class="muted-text" style="padding:0.25rem 0.6rem">暂无对话</div>`;
+  } else {
+    const activeTask = state.tasks.find((item) => item.taskId === activeThreadId);
+    const highlightId = activeTask?.originConversationId || activeTask?.parentTaskId || activeThreadId;
+    const keyedRows = entries.map((entry) => {
+      const isActive = highlightId === entry.id;
+      const delAttr =
+        entry.kind === 'conv'
+          ? `data-del-conv="${escapeHtml(entry.id)}" aria-label="删除对话"`
+          : `data-del-task="${escapeHtml(entry.id)}" aria-label="删除记录"`;
+      return {
+        key: `side_${entry.id}`,
+        html: `<div class="thread-row ${isActive ? 'active' : ''}" data-row-thread="${escapeHtml(entry.id)}">
+          <button type="button" class="thread-item" data-thread="${escapeHtml(entry.id)}">
+            ${entry.dotStatus ? `<span class="status-dot ${escapeHtml(entry.dotStatus)}"></span>` : ''}
+            <span class="thread-meta">
+              <span class="thread-title">${escapeHtml(entry.title)}</span>
+            </span>
+          </button>
+          <button type="button" class="thread-del-btn" ${delAttr}>✕</button>
+        </div>`,
+      };
+    });
+    reconcileKeyedChildren(convsEl, keyedRows);
+  }
+
+  const devicesEl = document.getElementById('sidebar-devices-list')!;
+  const orderedMachines = sortedClientMachines();
+  if (orderedMachines.length === 0) {
+    devicesEl.innerHTML = `<button type="button" class="device-mini-btn" data-open-nodes="1"><span class="status-dot offline"></span><span class="device-mini-name">未接入设备</span><span class="device-mini-meta">点击接入</span></button>`;
+  } else {
+    devicesEl.innerHTML = orderedMachines
+      .map((m) => {
+        const healthyAgents = getHealthyPrimaryAgents(m);
+        const projCount = state.projects.filter((p) => p.machineId === m.machineId).length;
+        let metaText = '离线';
+        if (m.status === 'online') {
+          if (healthyAgents.length > 0) {
+            const names = healthyAgents.slice(0, 2).map((d) => formatAgentName(d.agentKind));
+            const extra = healthyAgents.length > 2 ? ` +${healthyAgents.length - 2}` : '';
+            metaText = `${names.join(' · ')}${extra}`;
+          } else {
+            metaText = projCount > 0 ? `${projCount} 项目` : '在线';
+          }
+        }
+        return `<button type="button" class="device-mini-btn" data-open-nodes="1">
+          <span class="status-dot ${escapeHtml(m.status)}"></span>
+          <span class="device-mini-name">${escapeHtml(m.displayName)}</span>
+          <span class="device-mini-meta">${escapeHtml(metaText)}</span>
+        </button>`;
+      })
+      .join('');
+  }
+
+  document.getElementById('settings-hitl-dot')!.hidden = state.pendingInteractions.length === 0;
+}
+
+function renderStageHeader(): void {
+  const titleEl = document.getElementById('stage-title')!;
+  const backBtn = document.getElementById('btn-stage-back') as HTMLButtonElement | null;
+  const chipEl = document.getElementById('stage-status-chip')!;
+  const inlineMetaEl = document.getElementById('stage-inline-meta');
+  const actionsEl = document.getElementById('stage-task-actions')!;
+  const headerDevicesEl = document.getElementById('header-devices-bar')!;
+  const collabTabsEl = document.getElementById('collab-tabs-bar')!;
+  const retryBtn = document.getElementById('btn-stage-retry') as HTMLButtonElement | null;
+  const stopBtn = document.getElementById('btn-stage-stop') as HTMLButtonElement | null;
+  const diffBtn = document.getElementById('btn-stage-diff') as HTMLButtonElement | null;
+  const diffLabelEl = document.getElementById('stage-diff-label');
+  const diffCountEl = document.getElementById('stage-diff-count');
+
+  if (isTaskThread()) {
+    const task = state.tasks.find((t) => t.taskId === activeThreadId);
+    const rootTask = task?.parentTaskId
+      ? state.tasks.find((r) => r.taskId === task.parentTaskId)
+      : task;
+
+    titleEl.textContent = task ? conciseDisplayTitle(task.title, 20) : activeThreadId;
+    titleEl.title = task?.prompt || task?.title || activeThreadId;
+    chipEl.className = `status-chip ${task ? statusChipClass(task.status) : ''}`;
+
+    if (task) {
+      chipEl.hidden = false;
+      chipEl.innerHTML = `<span class="status-dot ${escapeHtml(task.status)}"></span><span>${escapeHtml(statusLabel(task.status))}</span>`;
+
+      const originId = task.originConversationId || rootTask?.originConversationId || null;
+      if (backBtn) {
+        if (originId) {
+          const originConv = state.conversations.find((c) => c.conversationId === originId);
+          backBtn.hidden = false;
+          backBtn.dataset.gotoThread = originId;
+          backBtn.textContent = originConv ? `← ${originConv.title}` : '← 对话';
+        } else {
+          backBtn.hidden = true;
+          delete backBtn.dataset.gotoThread;
+        }
+      }
+
+      const { machineName, projectName, agentLabel } = resolveTaskWhereAndAgent(task);
+      const distinctSessionAgents = Array.from(
+        new Set(activeTaskSessions.map((s) => s.agentKind).filter(Boolean)),
+      );
+      const agentChain =
+        distinctSessionAgents.length > 0
+          ? distinctSessionAgents.map((a) => formatAgentName(a)).join(' → ')
+          : agentLabel;
+
+      if (inlineMetaEl) {
+        inlineMetaEl.hidden = false;
+        inlineMetaEl.textContent = [machineName, projectName, agentChain].filter(Boolean).join(' · ');
+      }
+
+      // Single clean segmented switcher for Multi-Agent DAG tasks ([ 总览 ] [ Codex · 子任务1 ] [ Codex · 子任务2 ])
+      const rootTaskId = task.parentTaskId || task.taskId;
+      const collabChildren = state.tasks.filter((c) => c.parentTaskId === rootTaskId);
+      if (collabChildren.length > 0) {
+        collabTabsEl.hidden = false;
+        const overviewActive = activeThreadId === rootTaskId;
+        const labelCounts = new Map<string, number>();
+        for (const ch of collabChildren) {
+          const key = `${formatAgentName(ch.assignedAgent)} · ${ch.title}`;
+          labelCounts.set(key, (labelCounts.get(key) || 0) + 1);
+        }
+        collabTabsEl.innerHTML = [
+          `<button type="button" class="collab-tab-btn ${overviewActive ? 'active' : ''}" data-goto-thread="${escapeHtml(rootTaskId)}">
+            <span class="status-dot ${escapeHtml(rootTask?.status || 'running')}"></span>
+            <span>总览</span>
+          </button>`,
+          ...collabChildren.map((ch, idx) => {
+            const isTabActive = activeThreadId === ch.taskId;
+            const baseKey = `${formatAgentName(ch.assignedAgent)} · ${ch.title}`;
+            const tabTitle = (labelCounts.get(baseKey) || 0) > 1 ? `${baseKey} #${idx + 1}` : baseKey;
+            return `<button type="button" class="collab-tab-btn ${isTabActive ? 'active' : ''}" data-goto-thread="${escapeHtml(ch.taskId)}">
+              <span class="status-dot ${escapeHtml(ch.status)}"></span>
+              <span>${escapeHtml(tabTitle)}</span>
+            </button>`;
+          }),
+        ].join('');
+      } else {
+        collabTabsEl.hidden = true;
+        collabTabsEl.innerHTML = '';
+      }
+    } else {
+      if (backBtn) backBtn.hidden = true;
+      if (inlineMetaEl) inlineMetaEl.hidden = true;
+      chipEl.hidden = true;
+      chipEl.textContent = '';
+      collabTabsEl.hidden = true;
+    }
+
+    const canRetry = Boolean(task && (task.status === 'failed' || task.status === 'parked'));
+    const canStop = Boolean(task && (task.status === 'running' || task.status === 'waiting_hitl'));
+    if (retryBtn) retryBtn.hidden = !canRetry;
+    if (stopBtn) stopBtn.hidden = !canStop;
+
+    const filesChanged = task && task.status !== 'running' ? task.diffStat?.filesChanged ?? 0 : 0;
+    const allAdded =
+      filesChanged > 0 && (task?.diffStat?.files ?? []).every((f) => f.status === 'added');
+    if (diffLabelEl) {
+      diffLabelEl.textContent = allAdded ? '产出' : '变更';
+    }
+    if (diffCountEl) {
+      diffCountEl.hidden = filesChanged <= 0;
+      diffCountEl.textContent = String(filesChanged);
+    }
+    if (diffBtn) {
+      diffBtn.classList.toggle('is-active', inspectorOpen);
+      diffBtn.setAttribute('aria-expanded', String(inspectorOpen));
+    }
+
+    actionsEl.hidden = false;
+    headerDevicesEl.hidden = true;
+  } else {
+    if (backBtn) backBtn.hidden = true;
+    if (inlineMetaEl) inlineMetaEl.hidden = true;
+    collabTabsEl.hidden = true;
+    collabTabsEl.innerHTML = '';
+    const conv = state.conversations.find((c) => c.conversationId === activeThreadId);
+    titleEl.textContent = conv ? conv.title : '新对话';
+    titleEl.title = '';
+    chipEl.className = 'status-chip';
+    chipEl.hidden = true;
+    chipEl.textContent = '';
+    actionsEl.hidden = true;
+    headerDevicesEl.hidden = false;
+    const orderedMachines = sortedClientMachines();
+    const visibleHeaderMachines = orderedMachines.slice(0, 3);
+    const hiddenCount = Math.max(0, orderedMachines.length - visibleHeaderMachines.length);
+    headerDevicesEl.innerHTML = [
+      ...visibleHeaderMachines.map((m) => {
+        const healthyAgents = getHealthyPrimaryAgents(m);
+        const agentSuffix =
+          healthyAgents.length > 0
+            ? ` · ${healthyAgents
+                .slice(0, 2)
+                .map((d) => formatAgentName(d.agentKind))
+                .join(' / ')}${healthyAgents.length > 2 ? ` +${healthyAgents.length - 2}` : ''}`
+            : m.status === 'offline'
+              ? ' · 离线'
+              : '';
+        return `<button type="button" class="header-device-pill ${m.status === 'offline' ? 'is-offline' : ''}" data-open-nodes="1">
+          <span class="status-dot ${escapeHtml(m.status)}"></span>
+          <span>${escapeHtml(m.displayName)}<span class="pill-agent-sub">${escapeHtml(agentSuffix)}</span></span>
+        </button>`;
+      }),
+      hiddenCount > 0
+        ? `<button type="button" class="header-device-pill" data-open-nodes="1">+${hiddenCount} 台</button>`
+        : '',
+    ].join('');
+  }
+
+  renderComposerModelBadge();
+
+  const strip = document.getElementById('hitl-strip')!;
+  if (state.pendingInteractions.length === 0) {
+    strip.hidden = true;
+  } else {
+    const first = state.pendingInteractions[0]!;
+    strip.hidden = false;
+    strip.innerHTML = `
+      <span>有 <strong>${state.pendingInteractions.length}</strong> 项操作等待确认</span>
+      <button type="button" class="btn-primary push-end" id="btn-toast-hitl">处理</button>
+    `;
+    document.getElementById('btn-toast-hitl')?.addEventListener('click', () => openHitlModal(first));
+  }
+}
+
+function buildLiveStreamHtml(): string {
+  const stream = getActiveStreamForThread(activeThreadId);
+  if (!stream) {
+    return '';
+  }
+
+  const hasContent = Boolean(stream.streamingContentMd);
+  const hasThinking = Boolean(stream.streamingThinkingMd);
+  lastPatchedStreamThreadId = stream.threadId;
+  lastPatchedStreamContent = stream.streamingContentMd;
+  lastPatchedStreamThinking = stream.streamingThinkingMd;
+
+  return `
+    <div class="msg-row assistant ${hasContent ? '' : 'thinking-row'}" id="live-stream-row" data-item-key="__live_stream__" role="status" aria-live="polite">
+      <img src="${escapeHtml(currentAvatarSrc)}" alt="${escapeHtml(currentAssistantName)}" class="msg-avatar" width="30" height="30" data-dva-avatar="1">
+      <div class="msg-assistant-body">
+        <details class="steps-fold" id="live-thinking-fold" open ${hasThinking ? '' : 'hidden'}>
+          <summary>思考过程</summary>
+          <p class="thinking-text-box" id="live-thinking-text">${escapeHtml(stream.streamingThinkingMd)}</p>
+        </details>
+        <div class="thinking-pill" id="live-thinking-pill" ${hasContent ? 'hidden' : ''}>
+          <span class="thinking-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+          <span id="thinking-label">${escapeHtml(stream.thinkingLabel || '思考中')}</span>
+        </div>
+        <div id="live-stream-md" ${hasContent ? '' : 'hidden'}>${hasContent ? renderMarkdown(stream.streamingContentMd) : ''}</div>
+      </div>
+    </div>
+  `;
+}
+
+function flushLiveStreamRowPatch(): void {
+  liveStreamRafId = null;
+  const scroller = document.getElementById('chat-scroll')!;
+  const list = document.getElementById('messages-list')!;
+  const welcome = document.getElementById('welcome-hero')!;
+  const existing = document.getElementById('live-stream-row');
+  const stream = getActiveStreamForThread(activeThreadId);
+
+  if (!stream) {
+    if (existing) existing.remove();
+    return;
+  }
+
+  const wasNearBottom =
+    scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120;
+
+  if (!existing) {
+    welcome.hidden = true;
+    const html = buildLiveStreamHtml().trim();
+    if (html) {
+      list.insertAdjacentHTML('beforeend', html);
+      if (wasNearBottom) {
+        scroller.scrollTop = scroller.scrollHeight;
+      }
+    }
+    return;
+  }
+
+  if (lastPatchedStreamThreadId !== stream.threadId) {
+    lastPatchedStreamThreadId = stream.threadId;
+    lastPatchedStreamContent = '';
+    lastPatchedStreamThinking = '';
+  }
+
+  // Mutate inner slots ONLY — never replace #live-stream-row or recreate <img class="msg-avatar">!
+  const hasContent = Boolean(stream.streamingContentMd);
+  const hasThinking = Boolean(stream.streamingThinkingMd);
+  existing.classList.toggle('thinking-row', !hasContent);
+
+  const thinkingFold = document.getElementById('live-thinking-fold');
+  const thinkingText = document.getElementById('live-thinking-text');
+  if (thinkingFold && thinkingText) {
+    thinkingFold.hidden = !hasThinking;
+    if (stream.streamingThinkingMd !== lastPatchedStreamThinking) {
+      thinkingText.textContent = stream.streamingThinkingMd;
+      lastPatchedStreamThinking = stream.streamingThinkingMd;
+    }
+  }
+
+  const thinkingPill = document.getElementById('live-thinking-pill');
+  const thinkingLabelEl = document.getElementById('thinking-label');
+  if (thinkingPill) {
+    thinkingPill.hidden = hasContent;
+  }
+  if (thinkingLabelEl && !hasContent) {
+    const nextLabel = stream.thinkingLabel || '思考中';
+    if (thinkingLabelEl.textContent !== nextLabel) {
+      thinkingLabelEl.textContent = nextLabel;
+    }
+  }
+
+  const mdBox = document.getElementById('live-stream-md');
+  if (mdBox) {
+    mdBox.hidden = !hasContent;
+    if (hasContent && stream.streamingContentMd !== lastPatchedStreamContent) {
+      mdBox.innerHTML = renderMarkdown(stream.streamingContentMd);
+      lastPatchedStreamContent = stream.streamingContentMd;
+    }
+  }
+
+  if (wasNearBottom) {
+    scroller.scrollTop = scroller.scrollHeight;
+  }
+}
+
+function updateLiveStreamRowInPlace(immediate: boolean = false): void {
+  if (immediate) {
+    if (liveStreamRafId !== null) {
+      cancelAnimationFrame(liveStreamRafId);
+      liveStreamRafId = null;
+    }
+    flushLiveStreamRowPatch();
+    return;
+  }
+  if (liveStreamRafId !== null) return;
+  liveStreamRafId = requestAnimationFrame(flushLiveStreamRowPatch);
+}
+
+function cleanLiveThinkingSnippet(rawText: string): string {
+  const cleaned = rawText
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/`{3}[\s\S]*?`{3}/g, '')
+    .replace(/\[思考\]\s*/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  if (cleaned.length <= 200) return cleaned;
+  return `…${cleaned.slice(-196).trim()}`;
+}
+
+function renderTechnicalLogItemsHtml(
+  progress: SemanticTaskProgress,
+  isLiveRunning: boolean,
+  isTurnFailed: boolean,
+): { html: string; count: number; durationSec: number } {
+  const logs = progress.technicalLogs;
+  const html = logs
+    .map((entry, idx) => {
+      const isLast = idx === logs.length - 1;
+      let nodeClass = 'done';
+      let nodeSymbol = '✓';
+
+      if (entry.phase === 'hitl') {
+        nodeClass = 'hitl';
+        nodeSymbol = '!';
+      } else if (isLast && isTurnFailed && entry.phase === 'completed') {
+        nodeClass = 'failed';
+        nodeSymbol = '✕';
+      } else if (isLast && isLiveRunning) {
+        nodeClass = 'active';
+        nodeSymbol = '';
+      }
+
+      const checklistHtml =
+        entry.checklist && entry.checklist.length > 0
+          ? `<div class="tl-checklist">${entry.checklist
+              .map(
+                (item) =>
+                  `<span class="tl-check-chip ${item.status === 'done' ? 'done' : ''}">${
+                    item.status === 'done' ? '✓ ' : item.status === 'in_progress' ? '• ' : ''
+                  }${escapeHtml(item.title)}</span>`,
+              )
+              .join('')}</div>`
+          : '';
+
+      return `<li class="tl-step ${entry.isNoise ? 'is-scaffolding' : ''}">
+        <span class="tl-node ${nodeClass}" aria-hidden="true">${nodeSymbol}</span>
+        <div class="tl-body">
+          <div class="tl-tech-line">
+            <span class="tl-agent-tag">${escapeHtml(entry.agentLabel)}</span>
+            <span class="tl-tech-text">${escapeHtml(conciseDisplayTitle(entry.text, 120))}</span>
+          </div>
+          ${checklistHtml}
+        </div>
+        <span class="tl-time">${escapeHtml(formatShortTime(entry.createdAt))}</span>
+      </li>`;
+    })
+    .join('');
+
+  return { html, count: logs.length, durationSec: progress.durationSec };
+}
+
+function buildAgentSemanticFeedHtml(
+  agents: AgentSemanticState[],
+  opts: { compact?: boolean } = {},
+): string {
+  if (agents.length === 0) return '';
+  const rowsHtml = agents
+    .map((agent) => {
+      const dotStatus =
+        agent.status === 'done'
+          ? 'done'
+          : agent.status === 'failed'
+            ? 'failed'
+            : agent.status === 'waiting_hitl'
+              ? 'waiting_hitl'
+              : agent.status === 'pending'
+                ? 'offline'
+                : 'running';
+
+      const scopeHtml = agent.roleLabel && !agent.headline.includes(agent.roleLabel)
+        ? `<div class="agent-progress-scope">${escapeHtml(agent.roleLabel)}</div>`
+        : '';
+      const checklistHtml = agent.completed.length
+        ? `<div class="agent-progress-scope">已完成 · ${escapeHtml(agent.completed.slice(-3).join('、'))}</div>`
+        : '';
+
+      return `<div class="agent-progress-row is-${escapeHtml(agent.status)}">
+        <span class="status-dot ${escapeHtml(dotStatus)}" aria-hidden="true"></span>
+        <div class="agent-progress-main">
+          <div class="agent-progress-line">
+            <span class="agent-progress-name">${escapeHtml(agent.agentLabel)}</span>
+            <span class="agent-progress-action">${escapeHtml(agent.headline)}</span>
+          </div>
+          ${scopeHtml}
+          ${checklistHtml}
+        </div>
+      </div>`;
+    })
+    .join('');
+
+  return `<div class="agent-progress-list ${opts.compact ? 'is-compact' : ''}" aria-label="Agent 进度动态">${rowsHtml}</div>`;
+}
+
+function buildCollapsedTurnTraceHtml(
+  milestones: MilestoneRecord[],
+  failed: boolean,
+  task?: TaskRecord,
+  sessions: AgentSessionSummary[] = [],
+): string {
+  if (milestones.length === 0) return '';
+  const progress = buildSemanticTaskProgress(
+    task ?? { taskId: 'turn', status: failed ? 'failed' : 'done' },
+    milestones,
+    sessions,
+  );
+  const tech = renderTechnicalLogItemsHtml(progress, false, failed);
+  if (tech.count === 0) return '';
+  const durText = tech.durationSec > 0 ? ` · ${tech.durationSec}s` : '';
+  const summaryLabel = failed
+    ? `执行中断 · 查看执行日志与技术细节 · ${tech.count} 条${durText}`
+    : `查看执行日志与技术细节 · ${tech.count} 条${durText}`;
+  return `
+    <details class="turn-trace-fold">
+      <summary>
+        <span>${escapeHtml(summaryLabel)}</span>
+      </summary>
+      ${buildAgentSemanticFeedHtml(progress.agents, { compact: true })}
+      <ol class="tl-track tl-track-tech">${tech.html}</ol>
+    </details>
+  `;
+}
+
+function buildSharedContractFoldHtml(rootTask: TaskRecord | undefined): string {
+  if (!rootTask?.sharedContractMd?.trim()) return '';
+  return `
+    <details class="turn-trace-fold">
+      <summary>
+        <span>共享契约</span>
+      </summary>
+      <div class="collab-contract-body">${renderMarkdown(rootTask.sharedContractMd)}</div>
+    </details>
+  `;
+}
+
+function buildBottomLiveExecutionInnerHtml(task: TaskRecord, liveMilestones: MilestoneRecord[]): string {
+  const progress = buildSemanticTaskProgress(task, liveMilestones, activeTaskSessions);
+  const tech = renderTechnicalLogItemsHtml(progress, true, false);
+  const liveEntry = liveTaskActivity.get(task.taskId);
+  const thinkingNote = cleanLiveThinkingSnippet(liveEntry?.text || '');
+  const headText =
+    task.status === 'waiting_hitl'
+      ? '等待确认操作'
+      : progress.agents.length > 1
+        ? progress.headline
+        : task.title;
+  const traceKey = `live:${task.taskId}`;
+  const traceOpen = inlineTraceOpenOverrides.get(traceKey) ?? false;
+  const techFoldHtml =
+    tech.count > 0
+      ? `<details class="turn-trace-fold is-live-tech" data-inline-trace-fold="${escapeHtml(traceKey)}" ${traceOpen ? 'open' : ''}>
+          <summary>
+            <span>查看执行日志与技术细节 · ${tech.count} 条</span>
+          </summary>
+          <ol class="tl-track tl-track-tech">${tech.html}</ol>
+        </details>`
+      : '';
+
+  return `
+    <section class="turn-live-card" aria-label="当前执行进度">
+      <div class="turn-live-head">
+        <span class="status-dot ${escapeHtml(task.status === 'waiting_hitl' ? 'waiting_hitl' : 'running')}"></span>
+        <span class="turn-live-status">${escapeHtml(headText)}</span>
+        ${progress.semanticStepCount > 0 ? `<span class="count-pill">${progress.semanticStepCount} 项动态</span>` : ''}
+      </div>
+      <div class="turn-live-body">
+        ${buildAgentSemanticFeedHtml(progress.agents)}
+        <div class="live-thinking-note" id="live-ticker-box" ${thinkingNote ? '' : 'hidden'}>
+          <p class="live-thinking-text" id="live-ticker-pre">${escapeHtml(thinkingNote)}</p>
+        </div>
+        ${techFoldHtml}
+      </div>
+    </section>
+  `;
+}
+
+function buildBottomLiveExecutionTurnHtml(task: TaskRecord, liveMilestones: MilestoneRecord[]): string {
+  return `
+    <div class="msg-row assistant" id="live-execution-turn" data-item-key="__live_exec__" role="status" aria-live="polite">
+      <img src="${escapeHtml(currentAvatarSrc)}" alt="${escapeHtml(currentAssistantName)}" class="msg-avatar" width="30" height="30" data-dva-avatar="1">
+      <div class="msg-assistant-body">
+        ${buildBottomLiveExecutionInnerHtml(task, liveMilestones)}
+      </div>
+    </div>
+  `;
+}
+
+function buildInlineTurnArtifactChipsHtml(task: TaskRecord, targetTaskId?: string): string {
+  if (task.status !== 'done') return '';
+  const files = task.diffStat?.files ?? [];
+  if (files.length === 0) return '';
+  const compliant = isMachineDataCompliantForTask(task);
+  const tid = targetTaskId || task.taskId;
+
+  const chips = files
+    .slice(0, 8)
+    .map((f) => {
+      const opLabel = f.status === 'added' ? '新增' : f.status === 'deleted' ? '删除' : '修改';
+      if (compliant) {
+        return `<span class="artifact-chip-readonly">
+          <span class="file-op-tag ${escapeHtml(f.status)}">${opLabel}</span>
+          <span class="artifact-chip-path">${escapeHtml(f.path)}</span>
+          <span class="stat-add">+${f.additions}</span>
+          ${f.deletions > 0 ? `<span class="stat-del">-${f.deletions}</span>` : ''}
+        </span>`;
+      }
+      return `<button type="button" class="artifact-chip-btn" data-open-artifact-file="${escapeHtml(f.path)}" data-artifact-task="${escapeHtml(tid)}">
+        <span class="file-op-tag ${escapeHtml(f.status)}">${opLabel}</span>
+        <span class="artifact-chip-path">${escapeHtml(f.path)}</span>
+        <span class="stat-add">+${f.additions}</span>
+        ${f.deletions > 0 ? `<span class="stat-del">-${f.deletions}</span>` : ''}
+      </button>`;
+    })
+    .join('');
+
+  const noteHtml = compliant
+    ? `<span class="compliance-note">源码已按合规策略留存客户端本机</span>`
+    : '';
+  return `<div class="turn-artifacts-bar" aria-label="本轮产出与变更文件">${chips}${noteHtml}</div>`;
+}
+
+function ensureInlineTaskDetailLoaded(taskId: string): void {
+  const existing = inlineTaskDetailsCache.get(taskId);
+  if (existing?.loading) return;
+  if (existing && Date.now() - existing.fetchedAt < 8000) return;
+
+  inlineTaskDetailsCache.set(taskId, {
+    results: existing?.results ?? [],
+    milestones: existing?.milestones ?? [],
+    sessions: existing?.sessions ?? [],
+    loading: true,
+    fetchedAt: existing?.fetchedAt ?? 0,
+  });
+
+  const request = inlineTaskDetailsCache.get(taskId)!;
+  void apiFetch(`/api/v1/tasks/${encodeURIComponent(taskId)}`)
+    .then(async (r) => {
+      if (!r.ok) throw new Error(`任务记录加载失败 · HTTP ${r.status}`);
+      const detail = (await r.json()) as {
+        task?: TaskRecord;
+        results?: ThreadMessageRecord[];
+        milestones: MilestoneRecord[];
+        sessions: AgentSessionSummary[];
+      };
+      if (inlineTaskDetailsCache.get(taskId) !== request) return;
+      const results = detail.results ?? [];
+      const milestones = detail.milestones ?? [];
+      // Keep SSE events that arrived after the server took its snapshot.
+      const lastId = milestones.at(-1)?.id ?? 0;
+      const resultIds = new Set(results.map((msg) => msg.messageId));
+      inlineTaskDetailsCache.set(taskId, {
+        results: results.concat(request.results.filter((msg) => !resultIds.has(msg.messageId))).sort((a, b) => a.createdAt - b.createdAt),
+        milestones: milestones.concat(request.milestones.filter((m) => m.id > lastId)),
+        sessions: detail.sessions || [],
+        loading: false,
+        fetchedAt: Date.now(),
+      });
+      const local = state.tasks.find((t) => t.taskId === taskId);
+      const current = local && local.updatedAt >= (detail.task?.updatedAt ?? 0) ? local : detail.task;
+      if (current && !local) state.tasks.push(current);
+      if (current) {
+        if (
+          retryingTaskIds.has(taskId) &&
+          current.status !== 'running' &&
+          current.status !== 'waiting_hitl'
+        ) {
+          return;
+        }
+        patchInlineTaskCardsInPlace(current);
+      }
+    })
+    .catch((err) => {
+      if (inlineTaskDetailsCache.get(taskId) !== request) return;
+      request.loading = false;
+      request.fetchedAt = 0;
+      if (document.querySelector(`[data-task-reports="${CSS.escape(taskId)}"]`)) {
+        showBannerError(String(err), () => ensureInlineTaskDetailLoaded(taskId));
+      }
+    });
+}
+
+function formatElapsedDuration(startMs?: number): string {
+  if (!startMs) return '';
+  const sec = Math.max(1, Math.floor((Date.now() - startMs) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}m ${s}s`;
+}
+
+function ensureLiveElapsedTicker(): void {
+  const anyRunning = state.tasks.some(
+    (t) => t.status === 'running' || t.status === 'waiting_hitl',
+  );
+  if (!anyRunning) {
+    if (liveElapsedTimerId !== null) {
+      window.clearInterval(liveElapsedTimerId);
+      liveElapsedTimerId = null;
+    }
+    return;
+  }
+  if (liveElapsedTimerId !== null) return;
+  liveElapsedTimerId = window.setInterval(() => {
+    const nodes = document.querySelectorAll<HTMLElement>('[data-live-elapsed-start]');
+    if (nodes.length === 0) {
+      const stillRunning = state.tasks.some(
+        (t) => t.status === 'running' || t.status === 'waiting_hitl',
+      );
+      if (!stillRunning && liveElapsedTimerId !== null) {
+        window.clearInterval(liveElapsedTimerId);
+        liveElapsedTimerId = null;
+      }
+      return;
+    }
+    for (const el of nodes) {
+      const ts = Number(el.dataset.liveElapsedStart || '0');
+      if (ts > 0) el.textContent = formatElapsedDuration(ts);
+    }
+  }, 1000);
+}
+
+function buildNativeResumeCommand(
+  agentKind: string | undefined | null,
+  nativeSessionId: string | undefined,
+  cwd: string | undefined,
+): { cmd: string | null; desktopHint: string } {
+  const kind = (agentKind || 'codex').toLowerCase();
+  const cleanId =
+    nativeSessionId && !nativeSessionId.startsWith('native_') && !nativeSessionId.startsWith('agy_pending_')
+      ? nativeSessionId
+      : '';
+  const cdPart = cwd ? `cd "${shortenHomePath(cwd)}" && ` : '';
+
+  if (kind === 'codex') {
+    return {
+      cmd: cleanId ? `${cdPart}codex resume ${cleanId}` : null,
+      desktopHint: '已同步写入本机 Codex 会话库，可在 Codex 桌面端对应项目或 CLI 直接查看与续接',
+    };
+  }
+  if (kind === 'antigravity') {
+    return {
+      cmd: cleanId ? `${cdPart}agy --conversation ${cleanId}` : null,
+      desktopHint: '已保存至本机 Antigravity 会话目录，可通过 Antigravity 或 agy CLI 续接',
+    };
+  }
+  if (kind === 'claude') {
+    return {
+      cmd: cleanId ? `${cdPart}claude --resume ${cleanId}` : null,
+      desktopHint: '已保存至本机 Claude Code 项目历史，可通过 CLI 直接续接',
+    };
+  }
+  if (kind === 'workbuddy') {
+    return {
+      cmd: cleanId ? `${cdPart}codebuddy --resume ${cleanId}` : null,
+      desktopHint: '已保存至本机 WorkBuddy 会话历史',
+    };
+  }
+  return { cmd: null, desktopHint: '已在客户端本机执行' };
+}
+
+function buildTaskMetaAndTraceFoldHtml(
+  task: TaskRecord,
+  milestones: MilestoneRecord[],
+  sessions: AgentSessionSummary[],
+  isRunning: boolean,
+): string {
+  const project = state.projects.find((p) => p.projectId === task.projectId);
+  const whereInfo = resolveTaskWhereAndAgent(task);
+  const latestSess = sessions[sessions.length - 1] as
+    | (AgentSessionSummary & { nativeSessionId?: string })
+    | undefined;
+  const workspacePath = latestSess?.worktreeCwd || project?.rootCwd || '';
+  const nativeId = latestSess?.nativeSessionId || '';
+  const resumeInfo = buildNativeResumeCommand(
+    latestSess?.agentKind || task.assignedAgent,
+    nativeId,
+    workspacePath,
+  );
+
+  const progress = buildSemanticTaskProgress(task, milestones, sessions);
+  const tech = renderTechnicalLogItemsHtml(progress, isRunning, task.status === 'failed');
+  const durText = !isRunning && tech.durationSec > 0 ? ` · ${tech.durationSec}s` : '';
+  const countText = tech.count > 0 ? ` · ${tech.count} 条` : '';
+  const foldTitle = `查看执行日志与技术细节${countText}${durText}`;
+
+  const promptRow = task.prompt?.trim()
+    ? `<div class="task-detail-row">
+         <span class="task-detail-key">任务指令</span>
+         <span class="task-detail-val is-prompt">${escapeHtml(task.prompt.trim())}</span>
+       </div>`
+    : '';
+  const envRow = `<div class="task-detail-row">
+    <span class="task-detail-key">执行环境</span>
+    <span class="task-detail-val">${escapeHtml(
+      [whereInfo.machineName, whereInfo.projectName, whereInfo.agentLabel].filter(Boolean).join(' · '),
+    )}${workspacePath ? ` · <code class="task-detail-code">${escapeHtml(shortenHomePath(workspacePath))}</code>` : ''}</span>
+  </div>`;
+  const sessionRow = `<div class="task-detail-row">
+    <span class="task-detail-key">本机会话</span>
+    <span class="task-detail-val">
+      <span>${escapeHtml(resumeInfo.desktopHint)}</span>
+      ${
+        resumeInfo.cmd
+          ? ` <button type="button" class="btn-ghost btn-xs" data-copy-resume-cmd="${escapeHtml(resumeInfo.cmd)}">复制续接命令</button>`
+          : ''
+      }
+    </span>
+  </div>`;
+
+  const traceOpen = inlineTraceOpenOverrides.get(task.taskId) ?? false;
+
+  return `
+    <details class="turn-trace-fold" data-inline-trace-fold="${escapeHtml(task.taskId)}" ${traceOpen ? 'open' : ''}>
+      <summary>
+        <span>${escapeHtml(foldTitle)}</span>
+      </summary>
+      <div class="task-detail-box">
+        ${promptRow}
+        ${envRow}
+        ${sessionRow}
+      </div>
+      ${tech.html ? `<ol class="tl-track tl-track-tech">${tech.html}</ol>` : ''}
+    </details>
+  `;
+}
+
+function currentTaskProgress(task: TaskRecord): SemanticTaskProgress {
+  const detail = inlineTaskDetailsCache.get(task.taskId);
+  const milestones = detail?.milestones ?? [];
+  return buildSemanticTaskProgress(task, currentTurnMilestones(task.status, milestones), detail?.sessions);
+}
+
+function taskReports(task: TaskRecord): Map<string, TaskReport[]> {
+  const detail = inlineTaskDetailsCache.get(task.taskId);
+  const links = activeMessages.filter((msg) => msg.role === 'assistant' && msg.meta?.taskId === task.taskId);
+  return buildTaskReports(task, links, detail?.results ?? [], detail?.milestones ?? []);
+}
+
+function reportHtml(reports: TaskReport[] = []): string {
+  return reports.map((report) => {
+    const key = `report:${report.key}`;
+    const points = report.points.map((text) => `<li>${escapeHtml(text)}</li>`).join('');
+    return `<details class="task-report" data-inline-trace-fold="${escapeHtml(key)}" ${inlineTraceOpenOverrides.get(key) ? 'open' : ''}>
+      <summary><span class="report-label">${escapeHtml(report.label)}</span><span>${escapeHtml(report.preview)}</span></summary>
+      <div class="report-body">${points ? `<ul>${points}</ul>` : ''}${renderMarkdown(report.markdown)}</div>
+    </details>`;
+  }).join('');
+}
+
+function patchTaskReports(task: TaskRecord): void {
+  const slots = document.querySelectorAll<HTMLElement>(`[data-task-reports="${CSS.escape(task.taskId)}"]`);
+  if (!slots.length) return;
+  const groups = taskReports(task);
+  for (const slot of slots) {
+    const reports = groups.get(slot.dataset.reportLink!);
+    const signature = fastSig(JSON.stringify(reports ?? []));
+    if (slot.dataset.reportSig === signature) continue;
+    slot.dataset.reportSig = signature;
+    slot.innerHTML = reportHtml(reports);
+  }
+}
+
+function taskPreviewHtml(task: TaskRecord): string {
+  if (task.status === 'done' && task.finalSummaryMd) return '';
+  return currentTaskProgress(task).agents.map((agent) => {
+    const done = agent.completed.slice(-2).join('、');
+    const scope = agent.roleLabel && !agent.headline.includes(agent.roleLabel) ? agent.roleLabel : '';
+    return `<span class="task-preview-row"><strong>${escapeHtml(agent.agentLabel)}</strong> ${escapeHtml(
+      [scope, agent.headline].filter(Boolean).join(' · '),
+    )}${done ? `<span class="task-preview-done">已完成 · ${escapeHtml(done)}</span>` : ''}</span>`;
+  }).join('');
+}
+
+function buildInlineTaskBodyHtml(task: TaskRecord | undefined, taskId: string): string {
+  if (!task) {
+    return `<div class="muted-text" style="margin:0">正在同步任务状态…</div>`;
+  }
+  const compliant = isMachineDataCompliantForTask(task);
+  const detail = inlineTaskDetailsCache.get(taskId);
+  const milestones = detail?.milestones ?? [];
+  const sessions = detail?.sessions ?? [];
+  const project = state.projects.find((p) => p.projectId === task.projectId);
+  const hasWorktree =
+    Boolean(task.collaborative) ||
+    task.mode === 'dag_root' ||
+    sessions.some(
+      (s) =>
+        project &&
+        s.worktreeCwd &&
+        s.worktreeCwd.includes('/worktrees/') &&
+        s.worktreeCwd !== project.rootCwd,
+    );
+
+  const pendingHitls = state.pendingInteractions.filter((i) => i.taskId === taskId);
+  const hitlHtml = pendingHitls
+    .map((h) => {
+      const summary = String(h.payload.command || h.payload.summary || h.kind);
+      return `<div class="inline-card">
+        <span>待确认：<code>${escapeHtml(summary.slice(0, 120))}</code></span>
+        <div class="row-actions">
+          <button type="button" class="btn-secondary btn-xs" data-quick-hitl-deny="${escapeHtml(h.interactionId)}">驳回</button>
+          <button type="button" class="btn-primary btn-xs" data-quick-hitl-allow="${escapeHtml(h.interactionId)}">批准</button>
+          ${!compliant ? `<button type="button" class="btn-ghost btn-xs" data-open-hitl="${escapeHtml(h.interactionId)}">详情</button>` : ''}
+        </div>
+      </div>`;
+    })
+    .join('');
+
+  const isRunning = task.status === 'running' || task.status === 'waiting_hitl';
+  let stepsHtml = '';
+  if (isRunning) {
+    ensureLiveElapsedTicker();
+    const activeTurnMilestones = currentTurnMilestones(task.status, milestones);
+    const liveProgress = buildSemanticTaskProgress(task, activeTurnMilestones, sessions);
+    const thinkingNote = cleanLiveThinkingSnippet(liveTaskActivity.get(taskId)?.text || '');
+    const startTs =
+      activeTurnMilestones[0]?.createdAt ||
+      (milestones.length > activeTurnMilestones.length ? task.updatedAt : task.createdAt) ||
+      task.updatedAt ||
+      Date.now();
+    const liveHeadLabel =
+      task.status === 'waiting_hitl'
+        ? '等待你确认操作'
+        : liveProgress.agents.length > 1
+          ? liveProgress.headline
+          : task.title;
+    stepsHtml = `
+      <div class="turn-live-head is-inline">
+        <span class="status-dot ${escapeHtml(task.status)}"></span>
+        <span class="turn-live-status">${escapeHtml(liveHeadLabel)}</span>
+        <span class="elapsed-pill" data-live-elapsed-start="${startTs}">${escapeHtml(
+          formatElapsedDuration(startTs),
+        )}</span>
+      </div>
+      ${buildAgentSemanticFeedHtml(liveProgress.agents)}
+      <div class="live-thinking-note" data-inline-ticker-wrap="${escapeHtml(taskId)}" ${thinkingNote ? '' : 'hidden'}>
+        <p class="live-thinking-text" data-inline-ticker="${escapeHtml(taskId)}">${escapeHtml(thinkingNote)}</p>
+      </div>
+      ${buildTaskMetaAndTraceFoldHtml(task, milestones, sessions, true)}
+    `;
+  } else {
+    const doneProgress = currentTaskProgress(task);
+
+    stepsHtml = `
+      ${buildAgentSemanticFeedHtml(doneProgress.agents, { compact: true })}
+      ${buildTaskMetaAndTraceFoldHtml(task, milestones, sessions, false)}
+    `;
+  }
+
+  let summaryHtml = '';
+  if (!isRunning && task.finalSummaryMd?.trim()) {
+    const diag =
+      task.status === 'failed'
+        ? parseDiagnosticError(task.finalSummaryMd, { kind: 'result', status: 'failed' })
+        : null;
+    if (diag) {
+      summaryHtml = `<div class="diagnostic-error-card">
+        <div class="diag-header">
+          <span class="diag-title">${escapeHtml(diag.title)}</span>
+          ${diag.codeBadge ? `<span class="diag-code-badge">${escapeHtml(diag.codeBadge)}</span>` : ''}
+        </div>
+        <p class="diag-message">${escapeHtml(diag.message)}</p>
+      </div>`;
+    }
+  } else if (task.status === 'parked') {
+    summaryHtml = `<div class="muted-text" style="margin:0">任务已手动终止，可点击下方「重新执行」或「继续交代」恢复处理</div>`;
+  } else if (task.status === 'queued_offline') {
+    summaryHtml = `<div class="muted-text" style="margin:0">目标客户端离线，上线后自动补发执行</div>`;
+  }
+
+  const artifactsHtml = buildInlineTurnArtifactChipsHtml(task, taskId);
+  const filesCount = task.diffStat?.filesChanged ?? 0;
+
+  const actions: string[] = [
+    `<button type="button" class="toolbar-btn" data-reply-task="${escapeHtml(taskId)}">继续交代</button>`,
+  ];
+  if (!compliant && !isRunning && filesCount > 0) {
+    actions.push(
+      `<button type="button" class="toolbar-btn" data-review-task="${escapeHtml(taskId)}">查看变更</button>`,
+    );
+  }
+  if (!isRunning && task.status === 'done' && hasWorktree && filesCount > 0) {
+    actions.push(
+      `<button type="button" class="toolbar-btn primary-tint" data-merge-task="${escapeHtml(taskId)}">合并分支</button>`,
+    );
+  }
+  if (isRunning) {
+    actions.push(
+      `<button type="button" class="toolbar-btn danger-tint" data-stop-task="${escapeHtml(taskId)}">终止</button>`,
+    );
+  }
+  if (task.status === 'failed' || task.status === 'parked') {
+    actions.push(
+      `<button type="button" class="toolbar-btn primary-tint" data-retry-task="${escapeHtml(taskId)}">重新执行</button>`,
+    );
+  }
+
+  return `
+    ${hitlHtml}
+    ${stepsHtml}
+    ${summaryHtml}
+    ${artifactsHtml}
+    <div class="inline-task-actions">${actions.join('')}</div>
+  `;
+}
+
+function buildInlineTaskFoldHtml(linkedTaskId: string): string {
+  const t = state.tasks.find((item) => item.taskId === linkedTaskId);
+  const tStatus = t?.status || 'running';
+  const compliant = isMachineDataCompliantForTask(t);
+  const whereInfo = t ? resolveTaskWhereAndAgent(t) : null;
+  const metaText = [whereInfo?.machineName, whereInfo?.projectName, tStatus === 'done' ? whereInfo?.agentLabel : '', statusLabel(tStatus)]
+    .filter(Boolean)
+    .join(' · ');
+
+  const defaultOpen =
+    tStatus === 'running' || tStatus === 'waiting_hitl' || tStatus === 'failed';
+  const isOpen = inlineTaskOpenOverrides.has(linkedTaskId)
+    ? inlineTaskOpenOverrides.get(linkedTaskId)!
+    : defaultOpen;
+
+  ensureInlineTaskDetailLoaded(linkedTaskId);
+
+  return `
+    <details
+      class="inline-task-fold is-${escapeHtml(tStatus)}"
+      data-inline-task-card="${escapeHtml(linkedTaskId)}"
+      ${isOpen ? 'open' : ''}
+    >
+      <summary class="inline-task-summary">
+        <span class="status-dot ${escapeHtml(tStatus)}" data-inline-task-dot="1"></span>
+        <span class="inline-task-title" data-inline-task-title="1">${escapeHtml(t?.title || linkedTaskId)}</span>
+        ${compliant ? `<span class="compliance-mini-tag">合规</span>` : ''}
+        <span class="inline-task-meta" data-inline-task-meta="1">${escapeHtml(metaText)}</span>
+        <span class="task-preview" data-task-preview>${t ? taskPreviewHtml(t) : ''}</span>
+      </summary>
+      <div class="inline-task-body" data-inline-task-body="${escapeHtml(linkedTaskId)}">
+        ${buildInlineTaskBodyHtml(t, linkedTaskId)}
+      </div>
+    </details>
+  `;
+}
+
+function updateLiveTickerInPlace(taskId: string): void {
+  const entry = liveTaskActivity.get(taskId);
+  const thinkingNote = cleanLiveThinkingSnippet(entry?.text || '');
+  if (thinkingNote) {
+    for (const wrap of document.querySelectorAll<HTMLElement>(
+      `[data-inline-ticker-wrap="${CSS.escape(taskId)}"]`,
+    )) {
+      wrap.hidden = false;
+    }
+    for (const inlinePre of document.querySelectorAll<HTMLElement>(
+      `[data-inline-ticker="${CSS.escape(taskId)}"]`,
+    )) {
+      inlinePre.textContent = thinkingNote;
+    }
+  }
+  if (activeThreadId !== taskId) return;
+  const box = document.getElementById('live-ticker-box');
+  const pre = document.getElementById('live-ticker-pre');
+  if (pre && thinkingNote) {
+    if (box) box.hidden = false;
+    pre.textContent = thinkingNote;
+  }
+}
+
+async function triggerTaskRetry(taskId: string, clickedBtn?: HTMLButtonElement | null): Promise<void> {
+  if (retryingTaskIds.has(taskId)) return;
+  retryingTaskIds.add(taskId);
+  clearBannerError();
+  closeInspectorPane(false);
+
+  if (clickedBtn) {
+    clickedBtn.disabled = true;
+    clickedBtn.textContent = '启动中…';
+  }
+
+  // 0ms optimistic inline card transition (never hijacks main chat composer #btn-send)
+  const targetTask = state.tasks.find((t) => t.taskId === taskId);
+  const nowTs = Date.now();
+  liveTaskActivity.delete(taskId);
+  inlineTaskOpenOverrides.set(taskId, true);
+  if (targetTask) {
+    targetTask.status = 'running';
+    targetTask.finalSummaryMd = null;
+    targetTask.diffStat = null;
+    targetTask.updatedAt = nowTs;
+    patchInlineTaskCardsInPlace(targetTask);
+    renderSidebar();
+  }
+  if (isTaskThread()) {
+    renderStageHeader();
+    renderMessages({ forceScrollBottom: true });
+  }
+
+  const abortCtrl = new AbortController();
+  const timeoutTimer = window.setTimeout(() => abortCtrl.abort(), 14_000);
+  try {
+    const res = await apiFetch(`/api/v1/tasks/${encodeURIComponent(taskId)}/retry`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: abortCtrl.signal,
+      body: JSON.stringify({}),
+    });
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+      const errMsg = errBody.error || `重新执行请求失败 · HTTP ${res.status}`;
+      if (targetTask) {
+        targetTask.status = 'failed';
+        targetTask.finalSummaryMd = `重新执行失败：${errMsg}`;
+        patchInlineTaskCardsInPlace(targetTask);
+        renderSidebar();
+      }
+      showBannerError(errMsg, () => {
+        void triggerTaskRetry(taskId);
+      });
+    } else {
+      const okBody = (await res.json().catch(() => ({}))) as { task?: TaskRecord };
+      if (okBody.task) {
+        const idx = state.tasks.findIndex((t) => t.taskId === taskId);
+        if (idx !== -1) state.tasks[idx] = okBody.task;
+        patchInlineTaskCardsInPlace(okBody.task);
+        renderSidebar();
+      }
+      const cached = inlineTaskDetailsCache.get(taskId);
+      if (cached) cached.fetchedAt = 0;
+      ensureInlineTaskDetailLoaded(taskId);
+    }
+  } catch (err) {
+    const isTimeout = err instanceof DOMException && err.name === 'AbortError';
+    const errMsg = isTimeout
+      ? '唤醒客户端超时，请确认目标设备网络连接正常后重试'
+      : `网络请求异常：${err instanceof Error ? err.message : String(err)}`;
+    if (targetTask) {
+      targetTask.status = 'failed';
+      targetTask.finalSummaryMd = `重新执行失败：${errMsg}`;
+      patchInlineTaskCardsInPlace(targetTask);
+      renderSidebar();
+    }
+    showBannerError(errMsg, () => {
+      void triggerTaskRetry(taskId);
+    });
+  } finally {
+    window.clearTimeout(timeoutTimer);
+    retryingTaskIds.delete(taskId);
+    if (isTaskThread()) {
+      await refreshAll();
+    }
+  }
+}
+
+function fastSig(str: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `${str.length}_${(h >>> 0).toString(36)}`;
+}
+
+function reconcileKeyedChildren(
+  container: HTMLElement,
+  desired: Array<{ key: string; html: string }>,
+): void {
+  const existingByKey = new Map<string, HTMLElement>();
+  for (const child of Array.from(container.children) as HTMLElement[]) {
+    const k = child.dataset.itemKey;
+    if (k) existingByKey.set(k, child);
+  }
+
+  // If container holds non-keyed skeleton/placeholder, clear once cleanly
+  if (existingByKey.size === 0 && container.children.length > 0) {
+    container.innerHTML = '';
+  }
+
+  const desiredKeys = new Set(desired.map((d) => d.key));
+  for (const [k, node] of existingByKey.entries()) {
+    if (!desiredKeys.has(k)) {
+      if (k === '__live_stream__' || k === '__optimistic_user__') continue;
+      node.remove();
+      existingByKey.delete(k);
+    }
+  }
+
+  let cursor: ChildNode | null = container.firstChild;
+  for (let i = 0; i < desired.length; i++) {
+    const item = desired[i]!;
+    const isTailTurnItem = i >= desired.length - 2;
+    const sig = fastSig(item.html);
+    let node = existingByKey.get(item.key);
+
+    if (!node && isTailTurnItem && item.key.startsWith('msg_')) {
+      const tpl = document.createElement('template');
+      tpl.innerHTML = item.html.trim();
+      const fresh = tpl.content.firstElementChild as HTMLElement | null;
+      if (fresh && fresh.classList.contains('user') && existingByKey.has('__optimistic_user__')) {
+        const optUserNode = existingByKey.get('__optimistic_user__')!;
+        optUserNode.className = fresh.className;
+        optUserNode.dataset.itemKey = item.key;
+        optUserNode.dataset.itemSig = sig;
+        optUserNode.innerHTML = fresh.innerHTML;
+        existingByKey.delete('__optimistic_user__');
+        existingByKey.set(item.key, optUserNode);
+        node = optUserNode;
+      } else if (
+        fresh &&
+        fresh.classList.contains('assistant') &&
+        existingByKey.has('__live_stream__')
+      ) {
+        const liveNode = existingByKey.get('__live_stream__')!;
+        liveNode.removeAttribute('id');
+        liveNode.removeAttribute('role');
+        liveNode.removeAttribute('aria-live');
+        liveNode.className = fresh.className;
+        liveNode.dataset.itemKey = item.key;
+        liveNode.dataset.itemSig = sig;
+        const liveBody = liveNode.querySelector('.msg-assistant-body');
+        const freshBody = fresh.querySelector('.msg-assistant-body');
+        if (liveBody && freshBody) {
+          liveBody.innerHTML = freshBody.innerHTML;
+        }
+        existingByKey.delete('__live_stream__');
+        existingByKey.set(item.key, liveNode);
+        node = liveNode;
+      }
+    }
+
+    if (node) {
+      if (node.dataset.itemSig !== sig && item.key !== '__live_stream__') {
+        const tpl = document.createElement('template');
+        tpl.innerHTML = item.html.trim();
+        const fresh = tpl.content.firstElementChild as HTMLElement | null;
+        if (fresh) {
+          fresh.dataset.itemKey = item.key;
+          fresh.dataset.itemSig = sig;
+          const nextSiblingAfterOld = node.nextSibling;
+          node.replaceWith(fresh);
+          if (cursor === node) {
+            cursor = fresh;
+          } else if (cursor && cursor.parentNode !== container) {
+            cursor =
+              nextSiblingAfterOld && nextSiblingAfterOld.parentNode === container
+                ? nextSiblingAfterOld
+                : null;
+          }
+          node = fresh;
+          existingByKey.set(item.key, fresh);
+        }
+      }
+    } else {
+      const tpl = document.createElement('template');
+      tpl.innerHTML = item.html.trim();
+      const fresh = tpl.content.firstElementChild as HTMLElement | null;
+      if (!fresh) continue;
+      fresh.dataset.itemKey = item.key;
+      fresh.dataset.itemSig = sig;
+      node = fresh;
+    }
+
+    if (cursor && cursor.parentNode !== container) {
+      cursor = null;
+    }
+    if (node !== cursor) {
+      container.insertBefore(node, cursor);
+    } else {
+      cursor = cursor.nextSibling;
+    }
+  }
+
+  // Remove leftover __live_stream__ or __optimistic_user__ if not morphed
+  for (const tempKey of ['__live_stream__', '__optimistic_user__']) {
+    const leftover = existingByKey.get(tempKey);
+    if (leftover && !desiredKeys.has(tempKey)) {
+      leftover.remove();
+    }
+  }
+}
+
+function renderMessages(opts: { forceScrollBottom?: boolean } = {}): void {
+  const welcome = document.getElementById('welcome-hero')!;
+  const list = document.getElementById('messages-list')!;
+  const scroller = document.getElementById('chat-scroll')!;
+  const wasNearBottom =
+    opts.forceScrollBottom ||
+    scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120;
+  const taskMode = isTaskThread();
+  const currentTask = taskMode ? state.tasks.find((t) => t.taskId === activeThreadId) : undefined;
+
+  const activeStream = getActiveStreamForThread(activeThreadId);
+
+  const isBlankConversation =
+    !taskMode &&
+    !threadLoadingSkeleton &&
+    activeMessages.length === 0 &&
+    !activeStream;
+  welcome.hidden = !isBlankConversation;
+
+  if (threadLoadingSkeleton) {
+    list.innerHTML = `<div class="thread-skeleton" aria-busy="true"><div class="skeleton-bar"></div><div class="skeleton-bar"></div></div>`;
+    return;
+  }
+
+  const keyedItems: Array<{ key: string; html: string }> = [];
+
+  if (taskMode && activeChildTasks.length > 0) {
+    const contractHtml = buildSharedContractFoldHtml(currentTask);
+    if (contractHtml) {
+      keyedItems.push({ key: 'shared_contract', html: contractHtml });
+    }
+  }
+
+  // Partition task milestones chronologically across completed turns vs current live turn
+  let milestoneCursor = 0;
+  const consumeMilestonesUpTo = (cutoffTs: number): MilestoneRecord[] => {
+    const slice: MilestoneRecord[] = [];
+    while (milestoneCursor < activeTaskMilestones.length) {
+      const candidate = activeTaskMilestones[milestoneCursor]!;
+      const ts = candidate.createdAt ?? 0;
+      if (ts <= cutoffTs + 1500) {
+        slice.push(candidate);
+        milestoneCursor++;
+      } else {
+        break;
+      }
+    }
+    return slice;
+  };
+
+  // Find index of the latest terminal result message so inline artifact chips & active retry button bind ONLY to the latest turn
+  let latestResultMsgIdx = -1;
+  for (let i = activeMessages.length - 1; i >= 0; i--) {
+    const m = activeMessages[i]!;
+    if (
+      m.role === 'assistant' &&
+      (m.meta?.kind === 'result' || m.meta?.kind === 'error' || parseDiagnosticError(m.contentMd, m.meta))
+    ) {
+      latestResultMsgIdx = i;
+      break;
+    }
+  }
+
+  const isTaskActivelyRunning = Boolean(
+    taskMode &&
+      currentTask &&
+      (currentTask.status === 'running' || currentTask.status === 'waiting_hitl'),
+  );
+
+  // Locate the latest message referencing each taskId so follow-up turns render the single active inline task fold at the latest turn
+  const lastMsgIdxForTask = new Map<string, number>();
+  if (!taskMode) {
+    for (let i = 0; i < activeMessages.length; i++) {
+      const tid =
+        typeof activeMessages[i]?.meta?.taskId === 'string'
+          ? String(activeMessages[i]!.meta!.taskId)
+          : '';
+      if (tid) lastMsgIdxForTask.set(tid, i);
+    }
+  }
+
+  const reportsByTask = new Map<string, Map<string, TaskReport[]>>();
+  for (let idx = 0; idx < activeMessages.length; idx++) {
+    const msg = activeMessages[idx]!;
+    const msgKey = `msg_${msg.messageId || idx}`;
+    if (msg.role === 'user') {
+      const msgAttachments = extractMessageAttachments(msg.meta);
+      const attHtml = buildMessageAttachmentsHtml(msgAttachments);
+      const textHtml = msg.contentMd ? `<div>${escapeHtml(msg.contentMd)}</div>` : '';
+      keyedItems.push({
+        key: msgKey,
+        html: `
+          <div class="msg-row user" data-item-key="${escapeHtml(msgKey)}">
+            <div class="msg-user-bubble">${attHtml}${textHtml}</div>
+          </div>
+        `,
+      });
+      continue;
+    }
+
+    // Skip transient "已安排 / 正在重新启动…" receipt bubbles once a subsequent result or live execution card supersedes them
+    const isTransientAck =
+      taskMode &&
+      (msg.meta?.kind === 'dispatched' ||
+        msg.meta?.kind === 'retry_ack' ||
+        msg.meta?.kind === 'followup_ack');
+    if (isTransientAck) {
+      const hasLaterMessages = idx < activeMessages.length - 1;
+      if (hasLaterMessages || isTaskActivelyRunning) {
+        continue;
+      }
+    }
+
+    const isLatestTerminalTurn = idx === latestResultMsgIdx && !isTaskActivelyRunning;
+    const isTurnResultOrErr =
+      taskMode &&
+      (msg.meta?.kind === 'result' ||
+        msg.meta?.kind === 'error' ||
+        Boolean(parseDiagnosticError(msg.contentMd, msg.meta)));
+    const turnMilestones = isTurnResultOrErr ? consumeMilestonesUpTo(msg.createdAt) : [];
+
+    let thinkingBlock = '';
+    if (typeof msg.meta?.thinking === 'string' && msg.meta.thinking.trim()) {
+      thinkingBlock = `
+        <details class="steps-fold">
+          <summary>思考过程</summary>
+          <p class="thinking-text-box">${escapeHtml(msg.meta.thinking)}</p>
+        </details>
+      `;
+    }
+
+    const diagErr = parseDiagnosticError(msg.contentMd, msg.meta);
+    if (diagErr) {
+      const traceFold = buildCollapsedTurnTraceHtml(
+        turnMilestones,
+        true,
+        currentTask,
+        activeTaskSessions,
+      );
+      const isActiveFailure =
+        isLatestTerminalTurn && (!currentTask || currentTask.status === 'failed' || currentTask.status === 'parked');
+      const retryTargetId = isActiveFailure
+        ? (typeof msg.meta?.taskId === 'string' && msg.meta.taskId) || (taskMode ? activeThreadId : '')
+        : '';
+
+      keyedItems.push({
+        key: msgKey,
+        html: `
+          <div class="msg-row assistant" data-item-key="${escapeHtml(msgKey)}">
+            <img src="${escapeHtml(currentAvatarSrc)}" alt="${escapeHtml(currentAssistantName)}" class="msg-avatar" width="30" height="30" data-dva-avatar="1">
+            <div class="msg-assistant-body">
+              ${traceFold}
+              ${thinkingBlock}
+              <div class="diagnostic-error-card ${isActiveFailure ? '' : 'is-historical'}">
+                <div class="diag-header">
+                  <span class="diag-title">${escapeHtml(diagErr.title)}${isActiveFailure ? '' : ' · 已重试'}</span>
+                  ${diagErr.codeBadge ? `<span class="diag-code-badge">${escapeHtml(diagErr.codeBadge)}</span>` : ''}
+                  ${
+                    retryTargetId
+                      ? `<button type="button" class="toolbar-btn primary-tint push-end" data-retry-task="${escapeHtml(retryTargetId)}">重新执行</button>`
+                      : ''
+                  }
+                </div>
+                <p class="diag-message">${escapeHtml(diagErr.message)}</p>
+                ${
+                  diagErr.rawDetail
+                    ? `<details class="diag-raw-fold">
+                         <summary>查看原始诊断日志</summary>
+                         <pre class="diag-raw-pre">${escapeHtml(diagErr.rawDetail)}</pre>
+                       </details>`
+                    : ''
+                }
+              </div>
+            </div>
+          </div>
+        `,
+      });
+      continue;
+    }
+
+    const traceFold = buildCollapsedTurnTraceHtml(
+      turnMilestones,
+      false,
+      currentTask,
+      activeTaskSessions,
+    );
+    const turnArtifactsHtml =
+      taskMode && currentTask && isLatestTerminalTurn
+        ? buildInlineTurnArtifactChipsHtml(currentTask)
+        : '';
+
+    let extraCard = '';
+    const linkedTaskId = typeof msg.meta?.taskId === 'string' ? msg.meta.taskId : '';
+    if (!taskMode && linkedTaskId) {
+      const task = state.tasks.find((item) => item.taskId === linkedTaskId);
+      if (task && !reportsByTask.has(linkedTaskId)) reportsByTask.set(linkedTaskId, taskReports(task));
+      const reports = reportsByTask.get(linkedTaskId)?.get(msg.messageId);
+      const card = lastMsgIdxForTask.get(linkedTaskId) === idx ? buildInlineTaskFoldHtml(linkedTaskId) : '';
+      extraCard = `<div class="task-reports" data-task-reports="${escapeHtml(linkedTaskId)}"
+        data-report-link="${escapeHtml(msg.messageId)}" data-report-sig="${fastSig(JSON.stringify(reports ?? []))}">${reportHtml(reports)}</div>${card}`;
+    }
+
+    const hitlId = typeof msg.meta?.interactionId === 'string' ? msg.meta.interactionId : '';
+    if (hitlId) {
+      const pending = state.pendingInteractions.find((i) => i.interactionId === hitlId);
+      if (pending) {
+        extraCard = `
+          <div class="inline-card">
+            <span>待确认：<code>${escapeHtml(String(pending.payload.command || pending.payload.summary || pending.kind))}</code></span>
+            <button type="button" class="btn-primary" data-open-hitl="${escapeHtml(hitlId)}">审阅</button>
+          </div>
+        `;
+      }
+    }
+
+    keyedItems.push({
+      key: msgKey,
+      html: `
+        <div class="msg-row assistant" data-item-key="${escapeHtml(msgKey)}">
+          <img src="${escapeHtml(currentAvatarSrc)}" alt="${escapeHtml(currentAssistantName)}" class="msg-avatar" width="30" height="30" data-dva-avatar="1">
+          <div class="msg-assistant-body">
+            ${traceFold}
+            ${thinkingBlock}
+            ${renderMarkdown(msg.contentMd)}
+            ${turnArtifactsHtml}
+            ${extraCard}
+          </div>
+        </div>
+      `,
+    });
+  }
+
+  if (activeStream && (activeStream.optimisticUserText || activeStream.optimisticUserAttachments.length > 0)) {
+    const optText = activeStream.optimisticUserText;
+    const optAtts = activeStream.optimisticUserAttachments;
+    const alreadyPersisted = activeMessages.some((m) => {
+      if (m.role !== 'user') return false;
+      if (optText && m.contentMd === optText) return true;
+      if (!optText && optAtts.length > 0) {
+        const atts = extractMessageAttachments(m.meta);
+        return atts.some((a) => a.attachmentId === optAtts[0]?.attachmentId);
+      }
+      return false;
+    });
+    if (!alreadyPersisted) {
+      const attHtml = buildMessageAttachmentsHtml(optAtts);
+      const textHtml = optText ? `<div>${escapeHtml(optText)}</div>` : '';
+      keyedItems.push({
+        key: '__optimistic_user__',
+        html: `
+          <div class="msg-row user" data-item-key="__optimistic_user__">
+            <div class="msg-user-bubble">${attHtml}${textHtml}</div>
+          </div>
+        `,
+      });
+    }
+  }
+
+  // ALWAYS render the active turn's Live Execution Card at the VERY BOTTOM of the stream (Codex / Claude Code UX)
+  if (isTaskActivelyRunning && currentTask) {
+    const remainingLiveMilestones = activeTaskMilestones.slice(milestoneCursor);
+    keyedItems.push({
+      key: '__live_exec__',
+      html: buildBottomLiveExecutionTurnHtml(currentTask, remainingLiveMilestones),
+    });
+  } else if (activeStream) {
+    const liveStreamHtml = buildLiveStreamHtml();
+    if (liveStreamHtml) {
+      keyedItems.push({
+        key: '__live_stream__',
+        html: liveStreamHtml,
+      });
+    }
+  }
+
+  reconcileKeyedChildren(list, keyedItems);
+  if (wasNearBottom) {
+    scroller.scrollTop = scroller.scrollHeight;
+  }
+}
+
+function patchInlineTaskCardsInPlace(task: TaskRecord): void {
+  patchTaskReports(task);
+  const cards = document.querySelectorAll<HTMLDetailsElement>(
+    `details[data-inline-task-card="${CSS.escape(task.taskId)}"]`,
+  );
+  if (cards.length === 0) return;
+  const whereInfo = resolveTaskWhereAndAgent(task);
+  const metaText = [whereInfo.machineName, whereInfo.projectName, task.status === 'done' ? whereInfo.agentLabel : '', statusLabel(task.status)]
+    .filter(Boolean)
+    .join(' · ');
+
+  // Only auto-expand if a brand-new HITL approval requires user action; otherwise strictly respect user's manual fold/unfold choice
+  if (task.status === 'waiting_hitl' && !surfacedHitlTaskIds.has(task.taskId)) {
+    surfacedHitlTaskIds.add(task.taskId);
+    inlineTaskOpenOverrides.set(task.taskId, true);
+  } else if (task.status !== 'waiting_hitl') {
+    surfacedHitlTaskIds.delete(task.taskId);
+  }
+
+  const defaultOpen =
+    task.status === 'running' || task.status === 'waiting_hitl' || task.status === 'failed';
+  const desiredOpen = inlineTaskOpenOverrides.has(task.taskId)
+    ? inlineTaskOpenOverrides.get(task.taskId)!
+    : defaultOpen;
+
+  for (const card of cards) {
+    card.className = `inline-task-fold is-${task.status}`;
+    if (card.open !== desiredOpen) {
+      card.open = desiredOpen;
+    }
+    const dot = card.querySelector<HTMLElement>('[data-inline-task-dot]');
+    if (dot) dot.className = `status-dot ${task.status}`;
+    const titleEl = card.querySelector<HTMLElement>('[data-inline-task-title]');
+    if (titleEl) titleEl.textContent = task.title;
+    const metaEl = card.querySelector<HTMLElement>('[data-inline-task-meta]');
+    if (metaEl) metaEl.textContent = metaText;
+    const preview = card.querySelector<HTMLElement>('[data-task-preview]');
+    if (preview) preview.innerHTML = taskPreviewHtml(task);
+    const bodyEl = card.querySelector<HTMLElement>('[data-inline-task-body]');
+    if (bodyEl) {
+      bodyEl.innerHTML = buildInlineTaskBodyHtml(task, task.taskId);
+    }
+    const parentRow = card.closest<HTMLElement>('.msg-row[data-item-key]');
+    if (parentRow) {
+      parentRow.dataset.itemSig = fastSig(parentRow.outerHTML);
+    }
+  }
+}
+
+function patchBottomLiveExecutionInPlace(): void {
+  if (!isTaskThread()) return;
+  const currentTask = state.tasks.find((t) => t.taskId === activeThreadId);
+  if (!currentTask || (currentTask.status !== 'running' && currentTask.status !== 'waiting_hitl')) {
+    return;
+  }
+  const existingNode = document.getElementById('live-execution-turn');
+  if (!existingNode) {
+    renderMessages();
+    return;
+  }
+  let latestResultTs = 0;
+  for (let i = activeMessages.length - 1; i >= 0; i--) {
+    const m = activeMessages[i]!;
+    if (m.role === 'assistant' && (m.meta?.kind === 'result' || m.meta?.kind === 'error')) {
+      latestResultTs = m.createdAt;
+      break;
+    }
+  }
+  const liveMilestones = activeTaskMilestones.filter((m) => (m.createdAt ?? 0) > latestResultTs + 1500);
+  const scroller = document.getElementById('chat-scroll')!;
+  const wasNearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120;
+  const bodyEl = existingNode.querySelector('.msg-assistant-body');
+  if (bodyEl) {
+    bodyEl.innerHTML = buildBottomLiveExecutionInnerHtml(currentTask, liveMilestones);
+    if (wasNearBottom) {
+      scroller.scrollTop = scroller.scrollHeight;
+    }
+  }
+}
+
+// ============================================================================
+// Diff / HITL / Merge & Settings Modal Logic
+// ============================================================================
+
+function buildSideBySideDiffHtml(unifiedDiff: string): string {
+  if (!unifiedDiff.trim()) {
+    return `<div class="mini-item">当前无未提交或未合并的 Unified Diff 内容。</div>`;
+  }
+  const lines = unifiedDiff.split(/\r?\n/);
+  let oldLine = 1;
+  let newLine = 1;
+  let currentFile = 'patch';
+  const rowsHtml: string[] = [];
+
+  for (const line of lines) {
+    if (
+      line.startsWith('diff --git ') ||
+      line.startsWith('new file mode ') ||
+      line.startsWith('deleted file mode ') ||
+      line.startsWith('index ')
+    ) {
+      continue;
+    }
+    if (line.startsWith('+++ b/')) {
+      currentFile = line.slice(6).trim();
+      continue;
+    }
+    if (line.startsWith('--- ')) continue;
+    if (line.startsWith('@@')) {
+      const m = line.match(/@@ -(\d+)(?:,\d+)? \+(\d+)/);
+      if (m) {
+        oldLine = Number(m[1]);
+        newLine = Number(m[2]);
+      }
+      rowsHtml.push(
+        `<div class="diff-row"><div class="diff-cell diff-num">@@</div><div class="diff-cell">${escapeHtml(line)}</div><div class="diff-cell diff-num">@@</div><div class="diff-cell">${escapeHtml(currentFile)}</div></div>`,
+      );
+      continue;
+    }
+    if (line.startsWith('-')) {
+      const ln = oldLine++;
+      rowsHtml.push(
+        `<div class="diff-row" data-file="${escapeHtml(currentFile)}" data-line="${ln}" data-side="old"><div class="diff-cell diff-num">${ln}</div><div class="diff-cell diff-del">${escapeHtml(line)}</div><div class="diff-cell diff-num"></div><div class="diff-cell"></div></div>`,
+      );
+    } else if (line.startsWith('+')) {
+      const ln = newLine++;
+      rowsHtml.push(
+        `<div class="diff-row" data-file="${escapeHtml(currentFile)}" data-line="${ln}" data-side="new"><div class="diff-cell diff-num"></div><div class="diff-cell"></div><div class="diff-cell diff-num">${ln}</div><div class="diff-cell diff-add">${escapeHtml(line)}</div></div>`,
+      );
+    } else {
+      const oLn = oldLine++;
+      const nLn = newLine++;
+      rowsHtml.push(
+        `<div class="diff-row" data-file="${escapeHtml(currentFile)}" data-line="${nLn}" data-side="new"><div class="diff-cell diff-num">${oLn}</div><div class="diff-cell">${escapeHtml(line)}</div><div class="diff-cell diff-num">${nLn}</div><div class="diff-cell">${escapeHtml(line)}</div></div>`,
+      );
+    }
+  }
+  return `<div class="diff-grid" id="hitl-diff-grid">${rowsHtml.join('')}</div>`;
+}
+
+function attachDiffLineCommentHandler(container: HTMLElement): void {
+  container.querySelector('#hitl-diff-grid')?.addEventListener('click', (ev) => {
+    const row = (ev.target as HTMLElement).closest<HTMLElement>('.diff-row[data-line]');
+    if (!row) return;
+    const filePath = row.dataset.file || 'patch';
+    const line = Number(row.dataset.line || '1');
+    const side = (row.dataset.side as 'old' | 'new') || 'new';
+    const note = window.prompt(`为 ${filePath}:${line} 添加修改批注：`);
+    if (note?.trim()) {
+      currentLineComments.push({ filePath, line, side, comment: note.trim() });
+      const box = container.querySelector('#line-comments-box');
+      if (box) {
+        box.innerHTML = currentLineComments
+          .map((c) => `<div class="mini-item"><code>${escapeHtml(c.filePath)}:${c.line}</code> — ${escapeHtml(c.comment)}</div>`)
+          .join('');
+      }
+    }
+  });
+}
+
+function openHitlModal(rec: InteractionRecord): void {
+  currentHitl = rec;
+  currentLineComments = [];
+  const dialog = document.getElementById('hitl-dialog') as HTMLDialogElement;
+  document.getElementById('hitl-dialog-title')!.textContent = `确认操作 · ${rec.kind}`;
+  document.getElementById('hitl-dialog-footer')!.hidden = false;
+  const body = document.getElementById('hitl-dialog-body')!;
+
+  const unifiedDiff = typeof rec.payload.unifiedDiff === 'string' ? rec.payload.unifiedDiff : '';
+  const commandStr = typeof rec.payload.command === 'string' ? rec.payload.command : '';
+
+  let html = '';
+  if (commandStr) {
+    html += `<div class="mini-item"><strong>请求执行命令</strong><pre class="cmd-box">${escapeHtml(commandStr)}</pre><small>目录：${escapeHtml(String(rec.payload.cwd || ''))}</small></div>`;
+  } else if (unifiedDiff) {
+    html += `${buildSideBySideDiffHtml(unifiedDiff)}<div id="line-comments-box" class="stack-list" style="margin-block-start:0.65rem"></div>`;
+  } else {
+    html += `<pre class="mini-item">${escapeHtml(JSON.stringify(rec.payload, null, 2))}</pre>`;
+  }
+  html += `<input id="hitl-free-comment" type="text" class="full-input" style="margin-block-start:0.75rem" placeholder="输入备注或驳回原因…">`;
+
+  body.innerHTML = html;
+  attachDiffLineCommentHandler(body);
+  if (!dialog.open) dialog.showModal();
+}
+
+function extractPreviewTextFromFile(file: DiffFileChange | undefined, fallbackUnifiedDiff: string): string {
+  if (file?.afterText) return file.afterText;
+  const rawDiff = file?.unifiedDiff || fallbackUnifiedDiff;
+  if (!rawDiff.trim()) return '';
+
+  const out: string[] = [];
+  let inHunk = false;
+  for (const line of rawDiff.split(/\r?\n/)) {
+    if (line.startsWith('diff --git ')) {
+      if (inHunk && file?.unifiedDiff) break;
+      inHunk = false;
+      continue;
+    }
+    if (line.startsWith('@@')) {
+      inHunk = true;
+      continue;
+    }
+    if (!inHunk) continue;
+    if (line.startsWith('+') && !line.startsWith('+++ ')) {
+      out.push(line.slice(1));
+    } else if (line.startsWith(' ')) {
+      out.push(line.slice(1));
+    }
+  }
+  return out.join('\n');
+}
+
+function sliceDiffForSingleFile(fullDiff: string, targetPath: string): string {
+  if (!fullDiff.trim()) return '';
+  const chunks = fullDiff.split(/(?=^diff --git )/m);
+  for (const c of chunks) {
+    if (c.includes(`+++ b/${targetPath}`) || c.includes(`a/${targetPath} b/${targetPath}`)) {
+      return c;
+    }
+  }
+  return fullDiff;
+}
+
+function buildCompactInspectorDiffHtml(unifiedDiff: string): string {
+  if (!unifiedDiff.trim()) {
+    return `<div class="mini-item">当前无未提交变更内容。</div>`;
+  }
+  const rows: string[] = [];
+  let oldLine = 1;
+  let newLine = 1;
+  let currentFile = 'patch';
+
+  for (const line of unifiedDiff.split(/\r?\n/)) {
+    if (
+      line.startsWith('diff --git ') ||
+      line.startsWith('new file mode ') ||
+      line.startsWith('deleted file mode ') ||
+      line.startsWith('index ') ||
+      line.startsWith('--- ')
+    ) {
+      continue;
+    }
+    if (line.startsWith('+++ b/')) {
+      currentFile = line.slice(6).trim();
+      continue;
+    }
+    if (line.startsWith('@@')) {
+      const m = line.match(/@@ -(\d+)(?:,\d+)? \+(\d+)/);
+      if (m) {
+        oldLine = Number(m[1]);
+        newLine = Number(m[2]);
+      }
+      rows.push(
+        `<div class="udiff-row"><div class="diff-cell diff-num">@@</div><div class="diff-cell muted-text" style="margin:0">${escapeHtml(line)}</div></div>`,
+      );
+      continue;
+    }
+    if (line.startsWith('-')) {
+      const ln = oldLine++;
+      rows.push(
+        `<div class="udiff-row" data-file="${escapeHtml(currentFile)}" data-line="${ln}" data-side="old"><div class="diff-cell diff-num">${ln}</div><div class="diff-cell diff-del">${escapeHtml(line)}</div></div>`,
+      );
+    } else if (line.startsWith('+')) {
+      const ln = newLine++;
+      rows.push(
+        `<div class="udiff-row" data-file="${escapeHtml(currentFile)}" data-line="${ln}" data-side="new"><div class="diff-cell diff-num">${ln}</div><div class="diff-cell diff-add">${escapeHtml(line)}</div></div>`,
+      );
+    } else {
+      oldLine++;
+      const nLn = newLine++;
+      rows.push(
+        `<div class="udiff-row" data-file="${escapeHtml(currentFile)}" data-line="${nLn}" data-side="new"><div class="diff-cell diff-num">${nLn}</div><div class="diff-cell">${escapeHtml(line)}</div></div>`,
+      );
+    }
+  }
+  return `<div class="inspector-diff-unified" id="inspector-diff-grid">${rows.join('')}</div>`;
+}
+
+function closeInspectorPane(markDismissed: boolean = true): void {
+  if (markDismissed && isTaskThread()) {
+    inspectorDismissedTasks.add(activeThreadId);
+  }
+  inspectorOpen = false;
+  document.getElementById('workspace-shell')?.classList.remove('inspector-open');
+  const pane = document.getElementById('inspector-pane');
+  if (pane) pane.hidden = true;
+  renderStageHeader();
+}
+
+function renderInspectorPane(): void {
+  const shell = document.getElementById('workspace-shell');
+  const pane = document.getElementById('inspector-pane');
+  if (!shell || !pane) return;
+
+  if (!inspectorOpen || !inspectorDiffCache) {
+    shell.classList.remove('inspector-open');
+    pane.hidden = true;
+    return;
+  }
+
+  shell.classList.add('inspector-open');
+  pane.hidden = false;
+
+  const files = inspectorDiffCache.files;
+  const activeFile =
+    files.find((f) => f.path === inspectorSelectedPath) ?? files[0];
+  if (activeFile && inspectorSelectedPath !== activeFile.path) {
+    inspectorSelectedPath = activeFile.path;
+  }
+
+  const titleEl = document.getElementById('inspector-active-filename')!;
+  const statEl = document.getElementById('inspector-active-stat')!;
+  const filesStripEl = document.getElementById('inspector-files-strip')!;
+  const bodyEl = document.getElementById('inspector-body')!;
+  const mergeBtn = document.getElementById('btn-inspector-merge') as HTMLButtonElement | null;
+
+  titleEl.textContent = activeFile ? activeFile.path : inspectorDiffCache.branchName || '代码变更';
+  statEl.innerHTML = activeFile
+    ? `<span class="stat-add">+${activeFile.additions}</span>${
+        activeFile.deletions > 0 ? `<span class="stat-del">-${activeFile.deletions}</span>` : ''
+      }`
+    : '';
+
+  for (const tab of document.querySelectorAll<HTMLButtonElement>('#inspector-mode-tabs [data-imode]')) {
+    const active = tab.dataset.imode === inspectorMode;
+    tab.classList.toggle('active', active);
+    tab.setAttribute('aria-selected', String(active));
+  }
+
+  if (files.length > 1) {
+    filesStripEl.hidden = false;
+    filesStripEl.innerHTML = files
+      .map((f) => {
+        const isSel = f.path === inspectorSelectedPath;
+        const shortName = f.path.split('/').slice(-2).join('/');
+        return `<button type="button" class="inspector-file-tab ${isSel ? 'active' : ''}" data-select-ifile="${escapeHtml(f.path)}" title="${escapeHtml(f.path)}">
+          <span>${escapeHtml(shortName)}</span>
+          <span class="stat-add">+${f.additions}</span>
+        </button>`;
+      })
+      .join('');
+  } else {
+    filesStripEl.hidden = true;
+    filesStripEl.innerHTML = '';
+  }
+
+  if (mergeBtn) {
+    mergeBtn.hidden = !inspectorDiffCache.isWorktree;
+  }
+
+  if (files.length === 0 && !inspectorDiffCache.unifiedDiff.trim()) {
+    bodyEl.innerHTML = `<div class="mini-item">当前任务暂无未提交的产出文件或代码变更。</div>`;
+    return;
+  }
+
+  const singleFileDiff = activeFile
+    ? activeFile.unifiedDiff || sliceDiffForSingleFile(inspectorDiffCache.unifiedDiff, activeFile.path)
+    : inspectorDiffCache.unifiedDiff;
+
+  if (inspectorMode === 'preview' && activeFile && activeFile.status !== 'deleted') {
+    const previewText = extractPreviewTextFromFile(activeFile, singleFileDiff);
+    const isMarkdown = /\.mdx?$/i.test(activeFile.path);
+    if (!previewText.trim()) {
+      bodyEl.innerHTML = buildCompactInspectorDiffHtml(singleFileDiff);
+    } else if (isMarkdown) {
+      bodyEl.innerHTML = `<article class="artifact-doc-preview">${renderMarkdown(previewText)}</article>`;
+    } else {
+      bodyEl.innerHTML = `<pre class="artifact-code-preview"><code>${escapeHtml(previewText)}</code></pre>`;
+    }
+  } else {
+    bodyEl.innerHTML = buildCompactInspectorDiffHtml(singleFileDiff);
+    bodyEl.querySelector('#inspector-diff-grid')?.addEventListener('click', (ev) => {
+      const row = (ev.target as HTMLElement).closest<HTMLElement>('.udiff-row[data-line]');
+      if (!row) return;
+      const filePath = row.dataset.file || activeFile?.path || 'patch';
+      const line = Number(row.dataset.line || '1');
+      const side = (row.dataset.side as 'old' | 'new') || 'new';
+      const note = window.prompt(`为 ${filePath}:${line} 添加修改意见：`);
+      if (note?.trim()) {
+        currentLineComments.push({ filePath, line, side, comment: note.trim() });
+        const box = document.getElementById('inspector-line-comments');
+        if (box) {
+          box.innerHTML = currentLineComments
+            .map((c) => `<div class="mini-item"><code>${escapeHtml(c.filePath)}:${c.line}</code> — ${escapeHtml(c.comment)}</div>`)
+            .join('');
+        }
+      }
+    });
+  }
+}
+
+async function openInspectorPane(taskId: string, preferredFilePath?: string): Promise<void> {
+  const task = state.tasks.find((t) => t.taskId === taskId);
+  if (isMachineDataCompliantForTask(task)) {
+    showBannerError('当前客户端已开启数据合规模式，源码与 Diff 原文仅留存客户端本机');
+    return;
+  }
+  inspectorDismissedTasks.delete(taskId);
+  currentLineComments = [];
+  const commentsBox = document.getElementById('inspector-line-comments');
+  if (commentsBox) commentsBox.innerHTML = '';
+  const fb = document.getElementById('inspector-feedback');
+  if (fb) fb.hidden = true;
+
+  const needFetch = !inspectorDiffCache || inspectorLoadedTaskId !== taskId;
+
+  // 0ms Instant Open from cached task.diffStat.files if available!
+  if (needFetch && task?.diffStat?.files && task.diffStat.files.length > 0) {
+    const instantUnified = task.diffStat.files
+      .map((f) => f.unifiedDiff || '')
+      .filter(Boolean)
+      .join('\n');
+    inspectorLoadedTaskId = taskId;
+    inspectorDiffCache = {
+      taskId,
+      unifiedDiff: instantUnified,
+      isWorktree: false,
+      branchName: null,
+      files: task.diffStat.files,
+    };
+    const matchedInstant = preferredFilePath
+      ? inspectorDiffCache.files.find(
+          (f) =>
+            f.path === preferredFilePath ||
+            f.path.endsWith(`/${preferredFilePath}`) ||
+            preferredFilePath.endsWith(f.path),
+        )
+      : inspectorDiffCache.files[0];
+    inspectorSelectedPath = matchedInstant?.path ?? null;
+    inspectorMode =
+      matchedInstant && (matchedInstant.status === 'added' || /\.mdx?$/i.test(matchedInstant.path))
+        ? 'preview'
+        : 'diff';
+    inspectorOpen = true;
+    renderStageHeader();
+    renderInspectorPane();
+
+    // Background hydrate full worktree metadata
+    void apiFetch(`/api/v1/tasks/${encodeURIComponent(taskId)}/diff`).then(async (r) => {
+      if (!r.ok || inspectorLoadedTaskId !== taskId) return;
+      const diffData = (await r.json()) as {
+        unifiedDiff: string;
+        diffStat?: { files?: DiffFileChange[] } | null;
+        isWorktree: boolean;
+        branchName: string | null;
+      };
+      inspectorDiffCache = {
+        taskId,
+        unifiedDiff: diffData.unifiedDiff || instantUnified,
+        isWorktree: diffData.isWorktree,
+        branchName: diffData.branchName,
+        files: diffData.diffStat?.files ?? task.diffStat?.files ?? [],
+      };
+      if (inspectorOpen && inspectorLoadedTaskId === taskId) {
+        renderInspectorPane();
+      }
+    });
+    return;
+  }
+
+  if (needFetch) {
+    const res = await apiFetch(`/api/v1/tasks/${encodeURIComponent(taskId)}/diff`);
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+      showBannerError(errBody.error || `获取产出变更失败 · HTTP ${res.status}`);
+      return;
+    }
+    const diffData = (await res.json()) as {
+      unifiedDiff: string;
+      diffStat?: { files?: DiffFileChange[] } | null;
+      isWorktree: boolean;
+      branchName: string | null;
+    };
+    inspectorLoadedTaskId = taskId;
+    inspectorDiffCache = {
+      taskId,
+      unifiedDiff: diffData.unifiedDiff,
+      isWorktree: diffData.isWorktree,
+      branchName: diffData.branchName,
+      files: diffData.diffStat?.files ?? task?.diffStat?.files ?? [],
+    };
+  }
+
+  const files = inspectorDiffCache!.files;
+  const matchedFile = preferredFilePath
+    ? files.find((f) => f.path === preferredFilePath || f.path.endsWith(`/${preferredFilePath}`) || preferredFilePath.endsWith(f.path))
+    : files[0];
+
+  if (matchedFile) {
+    inspectorSelectedPath = matchedFile.path;
+    inspectorMode =
+      matchedFile.status === 'added' || /\.mdx?$/i.test(matchedFile.path) ? 'preview' : 'diff';
+  } else {
+    inspectorSelectedPath = null;
+    inspectorMode = 'diff';
+  }
+
+  inspectorOpen = true;
+  renderStageHeader();
+  renderInspectorPane();
+}
+
+async function submitHitlDecision(action: 'allow' | 'allow_session' | 'deny'): Promise<void> {
+  if (!currentHitl) return;
+  const dialog = document.getElementById('hitl-dialog') as HTMLDialogElement;
+  const comment = (document.getElementById('hitl-free-comment') as HTMLInputElement | null)?.value.trim() || undefined;
+
+  await apiFetch(`/api/v1/interactions/${encodeURIComponent(currentHitl.interactionId)}/resolve`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      resolvedBy: 'web',
+      decision: {
+        action,
+        comment,
+        answerText: comment,
+        lineComments: currentLineComments.length > 0 ? currentLineComments : undefined,
+      },
+    }),
+  });
+  currentHitl = null;
+  if (dialog.open) dialog.close();
+  await refreshAll();
+}
+
+function closeComposerModelMenu(restoreFocus: boolean = false): void {
+  const menu = document.getElementById('composer-model-menu');
+  const pill = document.getElementById('btn-composer-model') as HTMLButtonElement | null;
+  if (!menu || menu.hidden) return;
+  menu.hidden = true;
+  if (pill) {
+    pill.setAttribute('aria-expanded', 'false');
+    if (restoreFocus) pill.focus();
+  }
+}
+
+function renderComposerModelMenu(): void {
+  const menu = document.getElementById('composer-model-menu');
+  if (!menu) return;
+  const providers =
+    modelProvidersCache.length > 0 ? modelProvidersCache : state.brainProviders ?? [];
+  const readyProviders = providers.filter((p) => p.ready);
+  const currentProv =
+    state.brainRuntime?.configuredProvider ||
+    state.brainSummary?.routerProvider ||
+    savedRouterProvider;
+
+  const itemsHtml = readyProviders
+    .map((p) => {
+      const isCurrent = p.id === currentProv;
+      const modelMain =
+        p.id === 'codex'
+          ? p.savedModel || p.defaultModel || 'gpt-5.4'
+          : p.savedModel || p.defaultModel;
+      const subLabel = p.quota?.shortBadge
+        ? `${p.label} · ${p.quota.shortBadge}`
+        : p.label;
+      return `<button
+        type="button"
+        class="composer-menu-item"
+        role="menuitemradio"
+        aria-checked="${isCurrent ? 'true' : 'false'}"
+        data-quick-switch-provider="${escapeHtml(p.id)}"
+      >
+        <span class="composer-menu-main">${escapeHtml(modelMain)}</span>
+        <span class="composer-menu-sub">${escapeHtml(subLabel)}</span>
+      </button>`;
+    })
+    .join('');
+
+  menu.innerHTML = `
+    <div role="group" aria-label="已就绪模型" class="composer-menu-group">
+      ${itemsHtml}
+    </div>
+    <hr aria-hidden="true" class="composer-menu-sep">
+    <button type="button" class="composer-menu-item is-action" role="menuitem" data-open-model-settings="1">
+      <span class="composer-menu-main">配置更多模型…</span>
+    </button>
+  `;
+}
+
+function renderComposerModelBadge(): void {
+  const wrap = document.getElementById('composer-model-wrap');
+  const pill = document.getElementById('btn-composer-model') as HTMLButtonElement | null;
+  const dot = document.getElementById('composer-model-dot');
+  const label = document.getElementById('composer-model-label');
+  if (!wrap || !pill || !dot || !label) return;
+
+  if (isTaskThread() || !state.brainRuntime) {
+    closeComposerModelMenu(false);
+    wrap.hidden = true;
+    return;
+  }
+
+  const rt = state.brainRuntime;
+  wrap.hidden = false;
+  dot.className = `status-dot ${
+    rt.status === 'ready' ? 'online' : rt.status === 'failover' ? 'waiting_hitl' : 'offline'
+  }`;
+  const quotaEl = document.getElementById('composer-model-quota');
+  if (quotaEl) {
+    label.textContent = rt.composerBadge;
+    if (rt.quota?.shortBadge) {
+      quotaEl.hidden = false;
+      quotaEl.textContent = `· ${rt.quota.shortBadge}`;
+    } else {
+      quotaEl.hidden = true;
+      quotaEl.textContent = '';
+    }
+  } else {
+    label.textContent = rt.quota?.shortBadge
+      ? `${rt.composerBadge} · ${rt.quota.shortBadge}`
+      : rt.composerBadge;
+  }
+  pill.title = `${rt.activeProviderLabel} · ${rt.resolvedModel} · ${rt.detail}`;
+  if (!document.getElementById('composer-model-menu')?.hidden) {
+    renderComposerModelMenu();
+  }
+}
+
+function buildQuotaMeterHtml(quota?: BrainQuotaInfo | null): string {
+  if (!quota?.available || !quota.summaryText) return '';
+  const pct =
+    typeof quota.remainingPercent === 'number'
+      ? Math.max(0, Math.min(100, quota.remainingPercent))
+      : null;
+  const barHtml =
+    pct !== null
+      ? `<div class="quota-bar-track" role="progressbar" aria-label="剩余额度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}">
+           <div class="quota-bar-fill tone-${escapeHtml(quota.tone)}" style="inline-size:${pct}%"></div>
+         </div>`
+      : '';
+  return `<div class="quota-meter-row">
+    ${barHtml}
+    <span class="quota-summary-label tone-${escapeHtml(quota.tone)}">${escapeHtml(quota.summaryText)}</span>
+  </div>`;
+}
+
+function renderModelRuntimeCard(): void {
+  const cardEl = document.getElementById('dva-model-runtime-card');
+  if (!cardEl) return;
+  const rt = state.brainRuntime;
+  if (!rt) {
+    cardEl.innerHTML = `<div class="muted-text" style="margin:0">正在读取当前模型状态…</div>`;
+    return;
+  }
+
+  const dotCls =
+    rt.status === 'ready' ? 'online' : rt.status === 'failover' ? 'waiting_hitl' : 'offline';
+  const tagText =
+    rt.status === 'ready' ? '生效中' : rt.status === 'failover' ? '自动接管' : '待配置';
+  const tagCls =
+    rt.status === 'ready' ? 'online' : rt.status === 'failover' ? 'warn' : 'offline';
+  const titleLabel = rt.resolvedModel || rt.activeProviderLabel;
+  const cleanDetail =
+    rt.quota?.summaryText && rt.detail.includes(` · ${rt.quota.summaryText}`)
+      ? rt.detail.replace(` · ${rt.quota.summaryText}`, '')
+      : rt.detail;
+
+  cardEl.innerHTML = `
+    <div class="model-runtime-head">
+      <div class="model-runtime-title">
+        <span class="status-dot ${dotCls}"></span>
+        <strong>当前生效 · ${escapeHtml(titleLabel)}</strong>
+        <span class="client-state-tag ${tagCls}">${escapeHtml(tagText)}</span>
+      </div>
+      <span class="model-runtime-loc">${escapeHtml(rt.locationLabel)}</span>
+    </div>
+    <div class="model-runtime-detail">${escapeHtml(cleanDetail)}</div>
+    ${buildQuotaMeterHtml(rt.quota)}
+  `;
+}
+
+function renderProviderChoiceCards(): void {
+  const bar = document.getElementById('model-presets-bar');
+  if (!bar) return;
+  if (modelProvidersCache.length === 0) return;
+
+  bar.innerHTML = modelProvidersCache
+    .map((p) => {
+      const isSelected = p.id === selectedDraftProvider;
+      const isCurrentSaved = p.id === savedRouterProvider;
+      const dotHtml =
+        p.statusTone === 'online'
+          ? `<span class="status-dot online"></span>`
+          : p.statusTone === 'warn'
+            ? `<span class="status-dot waiting_hitl"></span>`
+            : `<span class="agent-empty-dot"></span>`;
+
+      return `<button
+        type="button"
+        class="provider-choice-card ${isSelected ? 'active' : ''} ${!p.ready ? 'is-unconfigured' : ''}"
+        data-preset="${escapeHtml(p.id)}"
+        role="radio"
+        aria-checked="${isSelected ? 'true' : 'false'}"
+      >
+        <span class="provider-card-top">
+          <strong class="provider-card-name">${escapeHtml(p.label)}</strong>
+          ${isCurrentSaved ? `<span class="provider-current-tag">当前选用</span>` : ''}
+        </span>
+        <span class="provider-card-status">
+          ${dotHtml}
+          <span>${escapeHtml(p.statusBadge)}</span>
+        </span>
+        ${buildQuotaMeterHtml(p.quota)}
+      </button>`;
+    })
+    .join('');
+}
+
+function renderModelQuickPicks(): void {
+  const row = document.getElementById('model-quick-picks');
+  const modelInput = document.getElementById('cfg-router-model') as HTMLInputElement | null;
+  if (!row || !modelInput) return;
+
+  const choice = modelProvidersCache.find((p) => p.id === selectedDraftProvider);
+  const suggestions = choice?.suggestedModels ?? [];
+  if (suggestions.length === 0) {
+    row.hidden = true;
+    row.innerHTML = '';
+    return;
+  }
+
+  const curVal = modelInput.value.trim();
+  row.hidden = false;
+  row.innerHTML = suggestions
+    .map((s) => {
+      const isAct = curVal === s.id || (!curVal && !s.id);
+      return `<button type="button" class="model-pick-chip ${isAct ? 'active' : ''}" data-pick-model="${escapeHtml(s.id)}">${escapeHtml(s.label)}</button>`;
+    })
+    .join('');
+}
+
+function selectDraftProvider(providerId: string, preserveInputIfSame: boolean = false): void {
+  const prev = selectedDraftProvider;
+  selectedDraftProvider = providerId;
+  const provInput = document.getElementById('cfg-router-provider') as HTMLInputElement | null;
+  const modelInput = document.getElementById('cfg-router-model') as HTMLInputElement | null;
+  const urlInput = document.getElementById('cfg-router-url') as HTMLInputElement | null;
+  const keyInput = document.getElementById('cfg-router-key') as HTMLInputElement | null;
+  const keyHint = document.getElementById('cfg-router-key-hint');
+  const statusHint = document.getElementById('cfg-model-status-hint');
+  const fb = document.getElementById('model-save-feedback');
+
+  if (provInput) provInput.value = providerId;
+  if (fb && prev !== providerId) fb.textContent = '';
+
+  const choice = modelProvidersCache.find((p) => p.id === providerId);
+  if (choice) {
+    if (modelInput) {
+      if (!preserveInputIfSame || prev !== providerId) {
+        modelInput.value =
+          choice.id === 'codex' && choice.savedModel === 'codex-default'
+            ? ''
+            : choice.savedModel;
+      }
+      modelInput.placeholder =
+        choice.id === 'codex'
+          ? `留空默认使用 ${choice.defaultModel || '本机配置'}`
+          : `例如 ${choice.defaultModel}`;
+    }
+    if (urlInput && (!preserveInputIfSame || prev !== providerId)) {
+      urlInput.value = choice.savedBaseUrl || '';
+    }
+    if (keyInput && prev !== providerId) {
+      keyInput.value = '';
+    }
+    if (keyHint) {
+      keyHint.textContent = choice.hasApiKey ? `已存 ${choice.maskedApiKey}` : '未配置密钥';
+    }
+    if (statusHint) {
+      if (choice.needsApiKey && !choice.hasApiKey) {
+        statusHint.textContent = '尚未配置密钥 · 可先保存配置备用，或保存并直接启用';
+      } else if (!choice.needsApiKey && choice.ready) {
+        statusHint.textContent = '已就绪 · 免密钥直接可用';
+      } else if (!choice.needsApiKey && !choice.ready) {
+        statusHint.textContent = '需对应客户端在线并安装 CLI';
+      } else {
+        statusHint.textContent =
+          providerId === savedRouterProvider ? '当前正在使用' : '配置已保存 · 随时可设为当前使用';
+      }
+    }
+  }
+
+  syncModelFormVisibility();
+  renderProviderChoiceCards();
+  renderModelQuickPicks();
+  syncModelActionButtons();
+}
+
+function syncModelActionButtons(): void {
+  const saveOnlyBtn = document.getElementById('btn-save-only-model') as HTMLButtonElement | null;
+  const saveActivateBtn = document.getElementById('btn-save-model') as HTMLButtonElement | null;
+  const keyInput = document.getElementById('cfg-router-key') as HTMLInputElement | null;
+  if (!saveOnlyBtn || !saveActivateBtn) return;
+
+  const isCurrentActive = selectedDraftProvider === savedRouterProvider;
+  const choice = modelProvidersCache.find((p) => p.id === selectedDraftProvider);
+  const typingNewKey = Boolean(keyInput?.value.trim());
+
+  if (isCurrentActive) {
+    saveOnlyBtn.hidden = true;
+    saveActivateBtn.textContent = '保存配置';
+  } else {
+    saveOnlyBtn.hidden = false;
+    saveOnlyBtn.textContent = '仅保存配置';
+    saveActivateBtn.textContent =
+      choice?.ready && !typingNewKey ? '设为当前使用' : '保存并设为当前';
+  }
+}
+
+function syncModelFormVisibility(): void {
+  const provider =
+    (document.getElementById('cfg-router-provider') as HTMLInputElement | null)?.value ||
+    selectedDraftProvider;
+  const needsApiFields =
+    provider === 'deepseek' || provider === 'doubao' || provider === 'openai-compatible';
+  document.getElementById('cfg-api-url-wrap')!.hidden = !needsApiFields;
+  document.getElementById('cfg-api-key-wrap')!.hidden = !needsApiFields;
+}
+
+function renderSettingsMachinesList(): void {
+  const machinesEl = document.getElementById('machines-list')!;
+  const summaryMetaEl = document.getElementById('nodes-summary-meta');
+  const ordered = sortedClientMachines();
+
+  const onlineMachinesCount = ordered.filter((m) => m.status === 'online').length;
+  const totalHealthyAgents = ordered.reduce(
+    (sum, m) => sum + getHealthyPrimaryAgents(m).length,
+    0,
+  );
+  if (summaryMetaEl) {
+    summaryMetaEl.textContent =
+      ordered.length === 0
+        ? '尚未接入设备'
+        : `${onlineMachinesCount}/${ordered.length} 台在线 · ${totalHealthyAgents} 个就绪 Agent`;
+  }
+
+  if (ordered.length === 0) {
+    machinesEl.innerHTML = `<div class="mini-item">尚未接入客户端设备，点击右上角「接入新设备」获取一键安装命令</div>`;
+    return;
+  }
+
+  const defaultOpenProjects = ordered.length === 1;
+
+  machinesEl.innerHTML = ordered
+    .map((m, idx) => {
+      const isEditing = editingMachineId === m.machineId;
+      const visibleDrivers = getVisibleClientDrivers(m);
+      const machineProjects = state.projects.filter((p) => p.machineId === m.machineId);
+      const showIdTag = m.displayName.trim() !== m.machineId.trim();
+
+      const agentsHtml =
+        visibleDrivers.length === 0
+          ? `<span class="muted-text" style="margin:0">未配置 Agent 驱动</span>`
+          : visibleDrivers
+              .map((d) => {
+                const ver = compactDriverVersion(d.version);
+                if (m.status === 'online' && d.healthy) {
+                  return `<span class="agent-status-pill is-ready">
+                    <span class="status-dot online"></span>
+                    <span class="agent-pill-name">${escapeHtml(formatAgentName(d.agentKind))}</span>
+                    ${ver ? `<span class="agent-pill-ver">${escapeHtml(ver)}</span>` : ''}
+                  </span>`;
+                }
+                if (m.status === 'offline' && d.healthy) {
+                  return `<span class="agent-status-pill is-offline">
+                    <span class="status-dot offline"></span>
+                    <span class="agent-pill-name">${escapeHtml(formatAgentName(d.agentKind))}</span>
+                    <span class="agent-pill-ver">离线</span>
+                  </span>`;
+                }
+                const unreadyHint = ver ? `${ver} · 未就绪` : '未安装';
+                return `<span class="agent-status-pill is-unready">
+                  <span class="agent-empty-dot"></span>
+                  <span class="agent-pill-name">${escapeHtml(formatAgentName(d.agentKind))}</span>
+                  <span class="agent-pill-ver">${escapeHtml(unreadyHint)}</span>
+                </span>`;
+              })
+              .join('');
+
+      const projectsHtml =
+        machineProjects.length === 0
+          ? ''
+          : `<details class="client-projects-fold" ${defaultOpenProjects || idx === 0 ? 'open' : ''}>
+              <summary class="client-projects-summary">
+                <span>项目目录</span>
+                <span class="group-count">${machineProjects.length}</span>
+              </summary>
+              <div class="client-projects-grid">
+                ${machineProjects
+                  .map(
+                    (p) => `<div class="client-project-row" title="${escapeHtml(p.rootCwd)}">
+                      <strong class="client-project-name">${escapeHtml(p.name)}</strong>
+                      <code class="client-project-path">${escapeHtml(shortenHomePath(p.rootCwd))}</code>
+                    </div>`,
+                  )
+                  .join('')}
+              </div>
+            </details>`;
+
+      const curMgr = (m.managerAgent || 'auto').trim() || 'auto';
+      const candidateKinds = Array.from(
+        new Set([
+          ...visibleDrivers
+            .filter((d) => d.agentKind !== 'doubao-rescue')
+            .map((d) => d.agentKind),
+          ...(curMgr !== 'auto' ? [curMgr] : []),
+        ]),
+      );
+      const mgrOptionsHtml = [
+        `<option value="auto" ${curMgr === 'auto' ? 'selected' : ''}>自动择优</option>`,
+        ...candidateKinds.map(
+          (k) =>
+            `<option value="${escapeHtml(k)}" ${curMgr === k ? 'selected' : ''}>${escapeHtml(formatAgentName(k))}</option>`,
+        ),
+      ].join('');
+
+      const policyHtml = `<div class="client-policy-grid">
+        <label class="client-policy-item">
+          <span class="policy-text">
+            <span class="policy-title">数据合规模式</span>
+            <span class="policy-sub">${
+              m.complianceLocked
+                ? '本机已锁定 · 禁传源码与原文'
+                : '仅回传任务总结与变更文件名'
+            }</span>
+          </span>
+          <input
+            type="checkbox"
+            switch
+            role="switch"
+            class="dva-switch"
+            data-toggle-compliance="${escapeHtml(m.machineId)}"
+            ${m.dataCompliance ? 'checked' : ''}
+            ${m.complianceLocked ? 'disabled' : ''}
+          >
+        </label>
+        <label class="client-policy-item" for="mgr-select-${escapeHtml(m.machineId)}">
+          <span class="policy-text">
+            <span class="policy-title">本机协同 Manager</span>
+            <span class="policy-sub">本机读盘立约与多 Worktree 调度</span>
+          </span>
+          <select
+            id="mgr-select-${escapeHtml(m.machineId)}"
+            class="policy-select"
+            data-select-manager="${escapeHtml(m.machineId)}"
+          >${mgrOptionsHtml}</select>
+        </label>
+      </div>`;
+
+      return `<article class="client-node-card ${m.status === 'offline' ? 'is-offline' : ''}">
+        <div class="client-card-head">
+          <div class="client-card-title-group">
+            <span class="status-dot ${escapeHtml(m.status)}"></span>
+            <strong class="client-card-name">${escapeHtml(m.displayName)}</strong>
+            <span class="client-state-tag ${escapeHtml(m.status)}">${m.status === 'online' ? '在线' : '离线'}</span>
+            <span class="client-state-tag ${m.nodeVersion ? 'online' : 'warn'}">${escapeHtml(m.nodeVersion ? `v${m.nodeVersion}` : '旧版待升级')}</span>
+            ${m.dataCompliance ? `<span class="compliance-mini-tag">合规</span>` : ''}
+            ${showIdTag ? `<code class="client-id-tag">${escapeHtml(m.machineId)}</code>` : ''}
+          </div>
+          ${
+            isEditing
+              ? ''
+              : `<div class="row-actions">
+                   <button type="button" class="btn-secondary btn-xs" data-upgrade-machine="${escapeHtml(m.machineId)}">升级客户端</button>
+                   <button type="button" class="btn-ghost btn-xs" data-start-rename="${escapeHtml(m.machineId)}">重命名</button>
+                 </div>`
+          }
+        </div>
+        ${
+          isEditing
+            ? `<div class="rename-inline-row">
+                 <input type="text" id="rename-machine-input" value="${escapeHtml(m.displayName)}" placeholder="输入设备名称">
+                 <button type="button" class="btn-primary btn-xs" data-save-rename="${escapeHtml(m.machineId)}">保存</button>
+                 <button type="button" class="btn-ghost btn-xs" data-cancel-rename="1">取消</button>
+               </div>`
+            : ''
+        }
+        <div class="client-agents-grid">${agentsHtml}</div>
+        ${policyHtml}
+        ${projectsHtml}
+      </article>`;
+    })
+    .join('');
+}
+
+async function loadSettingsData(): Promise<void> {
+  const [ctxRes, mdlRes, appRes, secRes] = await Promise.all([
+    apiFetch('/api/v1/context'),
+    apiFetch('/api/v1/settings/models'),
+    apiFetch('/api/v1/settings/appearance'),
+    apiFetch('/api/v1/security/overview'),
+  ]);
+
+  if (appRes.ok) {
+    const appCfg = (await appRes.json()) as Partial<AssistantIdentity>;
+    applyAssistantIdentity(appCfg);
+  }
+
+  if (secRes.ok) {
+    const secData = (await secRes.json()) as {
+      config: {
+        allowedEmails: string[];
+        sessionTtlDays: number;
+        smtpConfigured: boolean;
+        smtp: {
+          host: string;
+          port: number;
+          secure: boolean;
+          user: string;
+          hasPass: boolean;
+          maskedPass: string;
+        };
+        reporting: {
+          recipients: string[];
+          notifyOnLogin: boolean;
+          notifyOnTaskDone: boolean;
+          notifyOnTaskFailed: boolean;
+          notifyOnHighRiskHitl: boolean;
+        };
+      };
+      sessions: WebSessionInfo[];
+      audits: SecurityAuditRecord[];
+      stats24h: typeof securityStats24h;
+    };
+    currentAuthMode = secData.config.smtpConfigured ? 'email_otp' : 'bootstrap_token';
+    securitySessionsCache = secData.sessions || [];
+    securityAuditCache = secData.audits || [];
+    securityStats24h = secData.stats24h || securityStats24h;
+
+    (document.getElementById('sec-allowed-emails') as HTMLInputElement).value =
+      secData.config.allowedEmails.join(', ');
+    (document.getElementById('sec-session-days') as HTMLInputElement).value = String(
+      secData.config.sessionTtlDays || 7,
+    );
+    (document.getElementById('sec-smtp-host') as HTMLInputElement).value = secData.config.smtp.host || '';
+    (document.getElementById('sec-smtp-port') as HTMLInputElement).value = String(
+      secData.config.smtp.port || 465,
+    );
+    (document.getElementById('sec-smtp-user') as HTMLInputElement).value = secData.config.smtp.user || '';
+    const smtpPassInp = document.getElementById('sec-smtp-pass') as HTMLInputElement;
+    smtpPassInp.value = '';
+    smtpPassUserEdited = false;
+    document.getElementById('sec-smtp-pass-hint')!.textContent = secData.config.smtp.hasPass
+      ? `已存 ${secData.config.smtp.maskedPass}`
+      : '';
+    (document.getElementById('sec-report-recipients') as HTMLInputElement).value =
+      secData.config.reporting.recipients.join(', ');
+    (document.getElementById('sec-notify-login') as HTMLInputElement).checked =
+      secData.config.reporting.notifyOnLogin;
+    (document.getElementById('sec-notify-done') as HTMLInputElement).checked =
+      secData.config.reporting.notifyOnTaskDone;
+    (document.getElementById('sec-notify-failed') as HTMLInputElement).checked =
+      secData.config.reporting.notifyOnTaskFailed;
+    (document.getElementById('sec-notify-hitl') as HTMLInputElement).checked =
+      secData.config.reporting.notifyOnHighRiskHitl;
+
+    renderSecurityMonitorView();
+  }
+
+  if (ctxRes.ok) {
+    const ctx = (await ctxRes.json()) as { soulMd?: string; memoryMd: string };
+    const soulEditor = document.getElementById('soul-md-editor') as HTMLTextAreaElement | null;
+    if (soulEditor && typeof ctx.soulMd === 'string') {
+      soulEditor.value = ctx.soulMd;
+    }
+    (document.getElementById('memory-md-editor') as HTMLTextAreaElement).value = ctx.memoryMd;
+  }
+
+  if (mdlRes.ok) {
+    const mdl = (await mdlRes.json()) as {
+      runtime?: BrainRuntimeSnapshot;
+      providers?: BrainProviderChoice[];
+      router: { provider: string; model: string; base_url: string; masked_api_key: string; has_api_key: boolean };
+    };
+    if (mdl.runtime) {
+      state.brainRuntime = mdl.runtime;
+      renderComposerModelBadge();
+    }
+    if (mdl.providers) {
+      modelProvidersCache = mdl.providers;
+    }
+    savedRouterProvider =
+      mdl.router.provider === 'antigravity' ? 'gemini' : mdl.router.provider || 'codex';
+    renderModelRuntimeCard();
+    selectDraftProvider(savedRouterProvider, false);
+    const modelInput = document.getElementById('cfg-router-model') as HTMLInputElement | null;
+    if (modelInput) {
+      modelInput.value =
+        mdl.router.provider === 'codex' && mdl.router.model === 'codex-default'
+          ? ''
+          : mdl.router.model;
+    }
+    const urlInput = document.getElementById('cfg-router-url') as HTMLInputElement | null;
+    if (urlInput && mdl.router.base_url) {
+      urlInput.value = mdl.router.base_url;
+    }
+    renderModelQuickPicks();
+  }
+
+  renderSettingsMachinesList();
+}
+
+// ============================================================================
+// Live SSE Stream & Bootstrap
+// ============================================================================
+
+function scheduleSseReconnect(): void {
+  if (sseReconnectTimer !== null) return;
+  const loginDlg = document.getElementById('login-dialog') as HTMLDialogElement | null;
+  if (loginDlg?.open) return;
+  if (document.visibilityState === 'hidden') return;
+  const delayMs = Math.min(8_000, 1_000 * Math.pow(2, Math.min(sseReconnectAttempts, 3)));
+  sseReconnectAttempts++;
+  sseReconnectTimer = window.setTimeout(() => {
+    sseReconnectTimer = null;
+    if (document.visibilityState === 'hidden') return;
+    connectNamedSse();
+  }, delayMs);
+}
+
+function syncStateAfterReconnect(): void {
+  if (sseResyncInFlight) return;
+  const loginDlg = document.getElementById('login-dialog') as HTMLDialogElement | null;
+  if (loginDlg?.open) return;
+  sseResyncInFlight = (async () => {
+    try {
+      const targetThreadId = activeThreadId;
+      const syncSignal = AbortSignal.timeout(8_000);
+      const shouldFetchThread =
+        isTaskThread(targetThreadId) ||
+        state.conversations.some((c) => c.conversationId === targetThreadId) ||
+        Boolean(getActiveStreamForThread(targetThreadId));
+      const [stateRes, snap] = await Promise.all([
+        apiFetch('/api/v1/state', { signal: syncSignal }).catch(() => null),
+        shouldFetchThread ? fetchAndCacheThreadSnapshot(targetThreadId).catch(() => null) : Promise.resolve(null),
+      ]);
+      if (stateRes && stateRes.ok) {
+        const data = (await stateRes.json()) as AppState;
+        state.machines = data.machines;
+        state.projects = data.projects;
+        state.tasks = data.tasks;
+        state.conversations = data.conversations || [];
+        state.pendingInteractions = data.pendingInteractions;
+        state.brainSummary = data.brainSummary;
+        state.brainRuntime = data.brainRuntime;
+        if (data.brainProviders) {
+          state.brainProviders = data.brainProviders;
+          if (modelProvidersCache.length === 0) modelProvidersCache = data.brainProviders;
+        }
+        if (data.brainSummary?.routerProvider) {
+          savedRouterProvider = data.brainSummary.routerProvider;
+        }
+        if (data.assistant) applyAssistantIdentity(data.assistant);
+        else if (data.avatarUrl) applyDvaAvatar(data.avatarUrl);
+        renderSidebar();
+        renderStageHeader();
+        renderComposerModelBadge();
+      }
+      if (snap && activeThreadId === targetThreadId) {
+        activeMessages = snap.messages;
+        activeTaskMilestones = snap.milestones;
+        activeTaskSessions = snap.sessions;
+        activeChildTasks = snap.childTasks;
+        renderMessages();
+      }
+    } finally {
+      sseResyncInFlight = null;
+    }
+  })();
+}
+
+function ensureSseConnectedAndResync(forceSync: boolean = false): void {
+  const loginDlg = document.getElementById('login-dialog') as HTMLDialogElement | null;
+  if (loginDlg?.open) return;
+  const needsReconnect =
+    !globalEventSource || globalEventSource.readyState === EventSource.CLOSED;
+  if (needsReconnect) {
+    sseReconnectAttempts = 0;
+    connectNamedSse();
+    syncStateAfterReconnect();
+  } else if (forceSync) {
+    syncStateAfterReconnect();
+  }
+}
+
+function connectNamedSse(): void {
+  if (sseReconnectTimer !== null) {
+    window.clearTimeout(sseReconnectTimer);
+    sseReconnectTimer = null;
+  }
+  if (globalEventSource) {
+    globalEventSource.close();
+    globalEventSource = null;
+  }
+  const queryAuth = sessionToken ? `?token=${encodeURIComponent(sessionToken)}` : '';
+  const es = new EventSource(apiUrl(`/api/v1/stream/events${queryAuth}`));
+  globalEventSource = es;
+
+  es.addEventListener('connected', () => {
+    if (globalEventSource !== es) return;
+    const isReconnect = sseHasConnectedOnce;
+    sseHasConnectedOnce = true;
+    sseReconnectAttempts = 0;
+    if (isReconnect) {
+      syncStateAfterReconnect();
+    }
+  });
+
+  es.onerror = () => {
+    if (globalEventSource !== es) return;
+    if (es.readyState === EventSource.CLOSED) {
+      globalEventSource = null;
+      scheduleSseReconnect();
+    } else if (document.visibilityState === 'visible' && sseReconnectAttempts >= 2) {
+      // Safari / mobile browsers occasionally stall EventSource in CONNECTING after radio switches
+      es.close();
+      globalEventSource = null;
+      scheduleSseReconnect();
+    } else {
+      sseReconnectAttempts++;
+    }
+  };
+
+  es.addEventListener('thinking', (ev) => {
+    try {
+      const frame = JSON.parse(String((ev as MessageEvent).data)) as {
+        requestId?: string;
+        threadId?: string;
+        message?: string;
+      };
+      const stream =
+        (frame.requestId ? activeStreamsByRequestId.get(frame.requestId) : undefined) ||
+        (frame.threadId ? activeThreadStreams.get(frame.threadId) : undefined);
+      if (stream && !stream.streamingContentMd) {
+        stream.thinkingLabel = frame.message || `${currentAssistantName} 正在思考`;
+        if (stream.threadId === activeThreadId) {
+          updateLiveStreamRowInPlace();
+        }
+      }
+    } catch {
+      // ignore malformed thinking frame
+    }
+  });
+
+  es.addEventListener('stream.delta', (ev) => {
+    try {
+      const frame = JSON.parse(String((ev as MessageEvent).data)) as {
+        requestId: string;
+        threadId: string;
+        kind: 'thinking' | 'content';
+        delta: string;
+      };
+      const stream =
+        activeStreamsByRequestId.get(frame.requestId) ||
+        activeThreadStreams.get(frame.threadId);
+      if (!stream) return;
+
+      if (frame.kind === 'thinking') {
+        stream.streamingThinkingMd += frame.delta;
+      } else {
+        stream.streamingContentMd += frame.delta;
+      }
+      if (stream.threadId === activeThreadId) {
+        updateLiveStreamRowInPlace();
+      }
+    } catch {
+      // ignore malformed delta
+    }
+  });
+
+  es.addEventListener('task.activity', (ev) => {
+    try {
+      const frame = JSON.parse(String((ev as MessageEvent).data)) as {
+        taskId: string;
+        stream: string;
+        chunk: string;
+        timestamp: number;
+      };
+      // Only surface human-readable Agent reasoning (`thinking`); raw shell stdout/stderr noise belongs in local logs
+      if (frame.stream !== 'thinking') return;
+      const prev = liveTaskActivity.get(frame.taskId)?.text || '';
+      const combined = `${prev}${frame.chunk}`.slice(-500);
+      liveTaskActivity.set(frame.taskId, {
+        text: combined,
+        updatedAt: frame.timestamp,
+      });
+      updateLiveTickerInPlace(frame.taskId);
+    } catch {
+      // ignore malformed activity frame
+    }
+  });
+
+  // Granular SSE state patching: background tasks NEVER trigger full-page or other-conversation DOM refreshes
+  es.addEventListener('machine.updated', (ev) => {
+    try {
+      const { machine } = JSON.parse(String((ev as MessageEvent).data)) as { machine: MachineRecord };
+      const idx = state.machines.findIndex((m) => m.machineId === machine.machineId);
+      if (idx !== -1) state.machines[idx] = machine;
+      else state.machines.push(machine);
+      renderSidebar();
+      renderStageHeader();
+      const dlg = document.getElementById('settings-dialog') as HTMLDialogElement | null;
+      if (dlg?.open && !editingMachineId) renderSettingsMachinesList();
+      if (inspectorOpen && inspectorLoadedTaskId) {
+        const curTask = state.tasks.find((t) => t.taskId === inspectorLoadedTaskId);
+        if (isMachineDataCompliantForTask(curTask)) {
+          closeInspectorPane(false);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  });
+
+  es.addEventListener('project.updated', (ev) => {
+    try {
+      const { project } = JSON.parse(String((ev as MessageEvent).data)) as { project: ProjectRecord };
+      const idx = state.projects.findIndex((p) => p.projectId === project.projectId);
+      if (idx !== -1) state.projects[idx] = project;
+      else state.projects.push(project);
+      renderSidebar();
+      renderStageHeader();
+    } catch {
+      // ignore
+    }
+  });
+
+  es.addEventListener('conversation.updated', (ev) => {
+    try {
+      const { conversation } = JSON.parse(String((ev as MessageEvent).data)) as {
+        conversation: ConversationRecord;
+      };
+      const idx = state.conversations.findIndex((c) => c.conversationId === conversation.conversationId);
+      if (idx !== -1) state.conversations[idx] = conversation;
+      else state.conversations.unshift(conversation);
+      state.conversations.sort((a, b) => b.updatedAt - a.updatedAt);
+      renderSidebar();
+      if (conversation.conversationId === activeThreadId) {
+        renderStageHeader();
+      }
+    } catch {
+      // ignore
+    }
+  });
+
+  es.addEventListener('conversation.deleted', (ev) => {
+    try {
+      const { conversationId } = JSON.parse(String((ev as MessageEvent).data)) as {
+        conversationId: string;
+      };
+      const removedTaskIds = new Set(
+        state.tasks.filter((t) => t.originConversationId === conversationId).map((t) => t.taskId),
+      );
+      state.conversations = state.conversations.filter((c) => c.conversationId !== conversationId);
+      state.tasks = state.tasks.filter(
+        (t) =>
+          t.originConversationId !== conversationId &&
+          !(t.parentTaskId && removedTaskIds.has(t.parentTaskId)),
+      );
+      if (activeThreadId === conversationId || removedTaskIds.has(activeThreadId)) {
+        startNewConversation();
+      } else {
+        renderSidebar();
+        renderStageHeader();
+      }
+    } catch {
+      // ignore
+    }
+  });
+
+  es.addEventListener('task.deleted', (ev) => {
+    try {
+      const { taskId } = JSON.parse(String((ev as MessageEvent).data)) as { taskId: string };
+      state.tasks = state.tasks.filter((t) => t.taskId !== taskId);
+      activeChildTasks = activeChildTasks.filter((t) => t.taskId !== taskId);
+      if (activeThreadId === taskId) {
+        startNewConversation();
+      } else {
+        renderSidebar();
+        renderStageHeader();
+      }
+    } catch {
+      // ignore
+    }
+  });
+
+  es.addEventListener('task.updated', (ev) => {
+    try {
+      const { task } = JSON.parse(String((ev as MessageEvent).data)) as { task: TaskRecord };
+      retryingTaskIds.delete(task.taskId);
+      const idx = state.tasks.findIndex((t) => t.taskId === task.taskId);
+      if (idx !== -1) state.tasks[idx] = task;
+      else state.tasks.unshift(task);
+      state.tasks.sort((a, b) => b.updatedAt - a.updatedAt);
+
+      renderSidebar();
+      renderStageHeader();
+      patchInlineTaskCardsInPlace(task);
+
+      if (task.parentTaskId === activeThreadId) {
+        const cIdx = activeChildTasks.findIndex((c) => c.taskId === task.taskId);
+        if (cIdx !== -1) activeChildTasks[cIdx] = task;
+        else activeChildTasks.push(task);
+        renderMessages();
+      }
+
+      if (task.taskId === activeThreadId) {
+        if (task.status === 'running') {
+          if (inspectorOpen) closeInspectorPane(false);
+          inspectorDiffCache = null;
+          inspectorLoadedTaskId = null;
+        }
+        void apiFetch(`/api/v1/tasks/${encodeURIComponent(activeThreadId)}`).then(async (r) => {
+          if (r.ok && activeThreadId === task.taskId) {
+            const detail = (await r.json()) as {
+              milestones: MilestoneRecord[];
+              sessions: AgentSessionSummary[];
+              childTasks?: TaskRecord[];
+            };
+            activeTaskMilestones = detail.milestones;
+            activeTaskSessions = detail.sessions;
+            activeChildTasks = detail.childTasks ?? [];
+            renderStageHeader();
+            renderMessages();
+            if (
+              task.status === 'done' &&
+              (task.diffStat?.filesChanged ?? 0) > 0 &&
+              window.innerWidth >= 1160 &&
+              !inspectorOpen &&
+              !inspectorDismissedTasks.has(activeThreadId)
+            ) {
+              inspectorDiffCache = null;
+              await openInspectorPane(activeThreadId);
+            }
+          }
+        });
+      }
+    } catch {
+      // ignore
+    }
+  });
+
+  es.addEventListener('milestone.created', (ev) => {
+    try {
+      const { milestone } = JSON.parse(String((ev as MessageEvent).data)) as {
+        milestone: MilestoneRecord & { taskId: string };
+      };
+      const inlineCache = inlineTaskDetailsCache.get(milestone.taskId);
+      if (inlineCache && !inlineCache.milestones.some((m) => m.id === milestone.id)) {
+        inlineCache.milestones.push(milestone);
+      }
+      const inlineTask = state.tasks.find((t) => t.taskId === milestone.taskId);
+      if (inlineTask) {
+        patchInlineTaskCardsInPlace(inlineTask);
+      }
+      const cached = threadCache.get(milestone.taskId);
+      if (cached && !cached.milestones.some((m) => m.id === milestone.id)) {
+        cached.milestones.push(milestone);
+      }
+      // Background task milestone -> do NOT touch current conversation or scroll!
+      if (milestone.taskId !== activeThreadId) return;
+      if (!activeTaskMilestones.some((m) => m.id === milestone.id)) {
+        activeTaskMilestones.push(milestone);
+      }
+      patchBottomLiveExecutionInPlace();
+    } catch {
+      // ignore
+    }
+  });
+
+  es.addEventListener('message.created', (ev) => {
+    try {
+      const { message } = JSON.parse(String((ev as MessageEvent).data)) as {
+        message: ThreadMessageRecord;
+      };
+      if (message.role === 'assistant' && message.meta?.kind === 'result') {
+        const detail = inlineTaskDetailsCache.get(message.threadId);
+        if (detail && !detail.results.some((msg) => msg.messageId === message.messageId)) {
+          detail.results.push(message);
+          const task = state.tasks.find((t) => t.taskId === message.threadId);
+          if (task) patchTaskReports(task);
+        }
+      }
+      const cached = threadCache.get(message.threadId);
+      if (cached && !cached.messages.some((m) => m.messageId === message.messageId)) {
+        cached.messages.push(message);
+      }
+      // While actively streaming this exact thread, wait for finally morph so #live-stream-row transitions seamlessly
+      if (activeThreadStreams.has(message.threadId)) return;
+      // Message on another thread -> do NOT refresh or disturb current view!
+      if (message.threadId !== activeThreadId) return;
+      if (!activeMessages.some((m) => m.messageId === message.messageId)) {
+        activeMessages.push(message);
+        renderMessages();
+      }
+    } catch {
+      // ignore
+    }
+  });
+
+  es.addEventListener('interaction.created', (ev) => {
+    try {
+      const { interaction } = JSON.parse(String((ev as MessageEvent).data)) as {
+        interaction: InteractionRecord;
+      };
+      if (!state.pendingInteractions.some((i) => i.interactionId === interaction.interactionId)) {
+        state.pendingInteractions.push(interaction);
+      }
+      renderSidebar();
+      renderStageHeader();
+      if (interaction.taskId === activeThreadId) renderMessages();
+      const hitlTask = state.tasks.find((t) => t.taskId === interaction.taskId);
+      if (hitlTask) patchInlineTaskCardsInPlace(hitlTask);
+    } catch {
+      // ignore
+    }
+  });
+
+  es.addEventListener('interaction.updated', (ev) => {
+    try {
+      const { interaction } = JSON.parse(String((ev as MessageEvent).data)) as {
+        interaction: InteractionRecord;
+      };
+      state.pendingInteractions = state.pendingInteractions.filter(
+        (i) => i.interactionId !== interaction.interactionId,
+      );
+      if (interaction.status === 'pending' || interaction.status === 'parked_safety') {
+        state.pendingInteractions.push(interaction);
+      }
+      renderSidebar();
+      renderStageHeader();
+      if (interaction.taskId === activeThreadId) renderMessages();
+      const hitlTask = state.tasks.find((t) => t.taskId === interaction.taskId);
+      if (hitlTask) patchInlineTaskCardsInPlace(hitlTask);
+    } catch {
+      // ignore
+    }
+  });
+
+  es.addEventListener('audit.created', (ev) => {
+    try {
+      const { audit } = JSON.parse(String((ev as MessageEvent).data)) as {
+        audit: SecurityAuditRecord;
+      };
+      if (!securityAuditCache.some((a) => a.id === audit.id)) {
+        securityAuditCache.unshift(audit);
+        if (securityAuditCache.length > 150) securityAuditCache.length = 150;
+        if (audit.action === 'task.dispatched') securityStats24h.taskEvents++;
+        if (audit.category === 'command' || audit.category === 'file') {
+          securityStats24h.clientActions++;
+        }
+        if (audit.severity === 'warn' || audit.severity === 'critical') {
+          securityStats24h.alertsCount++;
+        }
+        const dlg = document.getElementById('settings-dialog') as HTMLDialogElement | null;
+        if (dlg?.open) renderSecurityMonitorView();
+      }
+    } catch {
+      // ignore
+    }
+  });
+
+  es.addEventListener('config.updated', () => {
+    void apiFetch('/api/v1/state').then(async (r) => {
+      if (!r.ok) return;
+      const data = (await r.json()) as AppState;
+      state.brainSummary = data.brainSummary;
+      state.brainRuntime = data.brainRuntime;
+      if (data.brainProviders) {
+        state.brainProviders = data.brainProviders;
+        modelProvidersCache = data.brainProviders;
+      }
+      if (data.brainSummary?.routerProvider) {
+        savedRouterProvider = data.brainSummary.routerProvider;
+      }
+      renderComposerModelBadge();
+      renderModelRuntimeCard();
+      if (data.assistant) applyAssistantIdentity(data.assistant);
+      else if (data.avatarUrl) applyDvaAvatar(data.avatarUrl);
+    });
+  });
+
+  es.addEventListener('notification.async_completion', (ev) => {
+    try {
+      const frame = JSON.parse(String((ev as MessageEvent).data)) as { voiceBrief?: string | null };
+      if (frame.voiceBrief) announceScreenReader(frame.voiceBrief);
+    } catch {
+      // ignore
+    }
+  });
+}
+
+async function refreshAll(): Promise<void> {
+  const res = await apiFetch('/api/v1/state');
+  if (!res.ok) return;
+  const data = (await res.json()) as AppState;
+  state.machines = data.machines;
+  state.projects = data.projects;
+  state.tasks = data.tasks;
+  state.conversations = data.conversations || [];
+  state.pendingInteractions = data.pendingInteractions;
+  state.brainSummary = data.brainSummary;
+  state.brainRuntime = data.brainRuntime;
+  if (data.brainProviders) {
+    state.brainProviders = data.brainProviders;
+    if (modelProvidersCache.length === 0) {
+      modelProvidersCache = data.brainProviders;
+    }
+  }
+  if (data.brainSummary?.routerProvider) {
+    savedRouterProvider = data.brainSummary.routerProvider;
+  }
+  if (data.assistant) applyAssistantIdentity(data.assistant);
+  else if (data.avatarUrl) applyDvaAvatar(data.avatarUrl);
+
+  renderSidebar();
+  renderStageHeader();
+  await loadActiveThreadConversation();
+  scheduleBackgroundPrefetch();
+
+  if (isTaskThread()) {
+    const curTask = state.tasks.find((t) => t.taskId === activeThreadId);
+    if (curTask?.status === 'running') {
+      if (inspectorOpen) closeInspectorPane(false);
+      inspectorDiffCache = null;
+      inspectorLoadedTaskId = null;
+    } else if (
+      curTask?.status === 'done' &&
+      (curTask.diffStat?.filesChanged ?? 0) > 0 &&
+      window.innerWidth >= 1160 &&
+      !inspectorOpen &&
+      !inspectorDismissedTasks.has(activeThreadId)
+    ) {
+      inspectorDiffCache = null;
+      await openInspectorPane(activeThreadId);
+    }
+  }
+}
+
+function setupSidebarResizer(): void {
+  const shell = document.getElementById('workspace-shell') as HTMLElement | null;
+  const resizer = document.getElementById('sidebar-resizer') as HTMLElement | null;
+  if (!shell || !resizer) return;
+
+  const MIN_W = 188;
+  const DEFAULT_W = 264;
+  const clampWidth = (w: number) => Math.round(Math.max(MIN_W, Math.min(w, Math.min(540, window.innerWidth * 0.5))));
+
+  const applyWidth = (w: number, persist: boolean = false) => {
+    const clamped = clampWidth(w);
+    shell.style.setProperty('--sidebar-width', `${clamped}px`);
+    if (persist) {
+      localStorage.setItem('dva_sidebar_width', String(clamped));
+    }
+  };
+
+  const savedRaw = Number(localStorage.getItem('dva_sidebar_width') || '');
+  if (Number.isFinite(savedRaw) && savedRaw >= MIN_W) {
+    applyWidth(savedRaw, false);
+  }
+
+  let dragging = false;
+  resizer.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0) return;
+    dragging = true;
+    resizer.setPointerCapture(ev.pointerId);
+    shell.classList.add('is-resizing');
+    ev.preventDefault();
+  });
+
+  resizer.addEventListener('pointermove', (ev) => {
+    if (!dragging) return;
+    applyWidth(ev.clientX, false);
+  });
+
+  const endDrag = (ev: PointerEvent) => {
+    if (!dragging) return;
+    dragging = false;
+    shell.classList.remove('is-resizing');
+    if (resizer.hasPointerCapture(ev.pointerId)) {
+      resizer.releasePointerCapture(ev.pointerId);
+    }
+    applyWidth(ev.clientX, true);
+  };
+
+  resizer.addEventListener('pointerup', endDrag);
+  resizer.addEventListener('pointercancel', endDrag);
+
+  resizer.addEventListener('dblclick', () => {
+    applyWidth(DEFAULT_W, true);
+  });
+
+  resizer.addEventListener('keydown', (ev) => {
+    const current = parseInt(getComputedStyle(shell).getPropertyValue('--sidebar-width'), 10) || DEFAULT_W;
+    if (ev.key === 'ArrowLeft') {
+      ev.preventDefault();
+      applyWidth(current - 16, true);
+    } else if (ev.key === 'ArrowRight') {
+      ev.preventDefault();
+      applyWidth(current + 16, true);
+    }
+  });
+}
+
+function syncLoginDialogUi(
+  mode: 'email_otp' | 'bootstrap_token',
+  ttlDays: number = 7,
+  maskedEmails: string[] = [],
+): void {
+  currentAuthMode = mode;
+  const emailFlow = document.getElementById('login-email-flow');
+  const bootstrapForm = document.getElementById('login-form');
+  const captionEl = document.getElementById('login-ttl-caption');
+  const emailInp = document.getElementById('login-email-input') as HTMLInputElement | null;
+  const errEl = document.getElementById('login-error');
+
+  if (errEl) errEl.hidden = true;
+  if (emailFlow) emailFlow.hidden = mode !== 'email_otp';
+  if (bootstrapForm) bootstrapForm.hidden = mode === 'email_otp';
+  if (captionEl) {
+    captionEl.textContent =
+      mode === 'email_otp'
+        ? `仅允许管理员白名单邮箱登录 · 验证后保存 ${ttlDays} 天登录态`
+        : '配置 SMTP 后静态口令将自动停用并切换为邮箱验证码登录';
+  }
+  if (emailInp) {
+    if (otpPendingEmail && !emailInp.value) emailInp.value = otpPendingEmail;
+    if (maskedEmails.length > 0) {
+      emailInp.placeholder = `输入白名单邮箱 · ${maskedEmails.join(' / ')}`;
+    }
+  }
+}
+
+async function openLoginDialog(): Promise<void> {
+  const dlg = document.getElementById('login-dialog') as HTMLDialogElement | null;
+  if (!dlg) return;
+  try {
+    const r = await fetch(apiUrl('/api/v1/auth/status'), { credentials: 'same-origin' });
+    if (r.ok) {
+      const st = (await r.json()) as {
+        authMode?: 'email_otp' | 'bootstrap_token';
+        sessionTtlDays?: number;
+        maskedAllowedEmails?: string[];
+        assistant?: Partial<AssistantIdentity>;
+        avatarUrl?: string;
+      };
+      if (st.assistant) applyAssistantIdentity(st.assistant);
+      else if (st.avatarUrl) applyDvaAvatar(st.avatarUrl);
+      syncLoginDialogUi(
+        st.authMode || 'email_otp',
+        st.sessionTtlDays || 7,
+        st.maskedAllowedEmails || [],
+      );
+    }
+  } catch {
+    // keep current mode
+  }
+  if (!dlg.open) dlg.showModal();
+}
+
+function setOtpStep(step: 'email' | 'code'): void {
+  const stepEmail = document.getElementById('login-step-email');
+  const stepCode = document.getElementById('login-step-code');
+  const errEl = document.getElementById('login-error');
+  if (errEl) errEl.hidden = true;
+  if (stepEmail) stepEmail.hidden = step !== 'email';
+  if (stepCode) stepCode.hidden = step !== 'code';
+  if (step === 'code') {
+    const hint = document.getElementById('otp-sent-hint');
+    if (hint) hint.textContent = `验证码已发送至 ${otpPendingEmail}`;
+    const otpInp = document.getElementById('login-otp-input') as HTMLInputElement | null;
+    if (otpInp) {
+      otpInp.value = '';
+      otpInp.focus();
+    }
+  } else {
+    (document.getElementById('login-email-input') as HTMLInputElement | null)?.focus();
+  }
+}
+
+function startOtpCooldown(seconds: number): void {
+  if (otpResendTimer) window.clearInterval(otpResendTimer);
+  otpResendRemainSec = seconds;
+  const resendBtn = document.getElementById('btn-resend-otp') as HTMLButtonElement | null;
+  const update = () => {
+    if (!resendBtn) return;
+    if (otpResendRemainSec > 0) {
+      resendBtn.disabled = true;
+      resendBtn.textContent = `${otpResendRemainSec}s 后重发`;
+    } else {
+      resendBtn.disabled = false;
+      resendBtn.textContent = '重新发送';
+      if (otpResendTimer) {
+        window.clearInterval(otpResendTimer);
+        otpResendTimer = null;
+      }
+    }
+  };
+  update();
+  otpResendTimer = window.setInterval(() => {
+    otpResendRemainSec = Math.max(0, otpResendRemainSec - 1);
+    update();
+  }, 1000);
+}
+
+function auditSeverityDotClass(sev: SecurityAuditRecord['severity']): string {
+  if (sev === 'critical') return 'failed';
+  if (sev === 'warn') return 'waiting_hitl';
+  return 'done';
+}
+
+function renderSecurityMonitorView(): void {
+  const tasksEl = document.getElementById('sec-stat-tasks');
+  const actionsEl = document.getElementById('sec-stat-actions');
+  const sessionsEl = document.getElementById('sec-stat-sessions');
+  const alertsEl = document.getElementById('sec-stat-alerts');
+  if (tasksEl) tasksEl.textContent = String(securityStats24h.taskEvents);
+  if (actionsEl) actionsEl.textContent = String(securityStats24h.clientActions);
+  if (sessionsEl) sessionsEl.textContent = String(securitySessionsCache.length);
+  if (alertsEl) alertsEl.textContent = String(securityStats24h.alertsCount);
+
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('#audit-filter-bar [data-audit-cat]')) {
+    btn.classList.toggle('active', btn.dataset.auditCat === activeAuditFilter);
+  }
+
+  const listEl = document.getElementById('security-audits-list');
+  if (listEl) {
+    const filtered =
+      activeAuditFilter === 'all'
+        ? securityAuditCache
+        : securityAuditCache.filter((a) => a.category === activeAuditFilter);
+
+    if (filtered.length === 0) {
+      listEl.innerHTML = `<div class="muted-text" style="padding:0.65rem 0.85rem">暂无匹配的操作审计记录</div>`;
+    } else {
+      listEl.innerHTML = filtered
+        .slice(0, 60)
+        .map((a) => {
+          const metaParts = [a.actor, a.ipAddress].filter(Boolean).join(' · ');
+          return `<div class="audit-row">
+            <span class="status-dot ${auditSeverityDotClass(a.severity)}"></span>
+            <span class="audit-time">${escapeHtml(formatShortTime(a.createdAt))}</span>
+            <span class="audit-summary">${escapeHtml(a.summary)}</span>
+            ${metaParts ? `<span class="audit-meta">${escapeHtml(metaParts)}</span>` : ''}
+          </div>`;
+        })
+        .join('');
+    }
+  }
+
+  const sessListEl = document.getElementById('security-sessions-list');
+  if (sessListEl) {
+    if (securitySessionsCache.length === 0) {
+      sessListEl.innerHTML = `<div class="mini-item">当前无持久化浏览器会话</div>`;
+    } else {
+      sessListEl.innerHTML = securitySessionsCache
+        .map((s) => {
+          const remainDays = Math.max(
+            1,
+            Math.ceil((s.expiresAt - Date.now()) / (24 * 3600 * 1000)),
+          );
+          const who = [s.email || s.label, s.email ? s.label : '', s.ipAddress]
+            .filter(Boolean)
+            .join(' · ');
+          return `<div class="mini-item row-between">
+            <div>
+              <div><strong>${escapeHtml(who)}</strong></div>
+              <div class="muted-text">剩余 ${remainDays} 天有效 · 最近活跃 ${escapeHtml(formatShortTime(s.lastSeenAt))}</div>
+            </div>
+            ${
+              s.isCurrent
+                ? `<span class="status-chip is-done">当前设备</span>`
+                : `<button type="button" class="btn-ghost" data-revoke-session="${escapeHtml(s.sessionId)}">踢出</button>`
+            }
+          </div>`;
+        })
+        .join('');
+    }
+  }
+}
+
+function openSettingsTab(
+  target: 'models' | 'nodes' | 'memory' | 'appearance' | 'security',
+): void {
+  const settingsDialog = document.getElementById('settings-dialog') as HTMLDialogElement;
+  for (const tab of document.querySelectorAll<HTMLButtonElement>('.settings-tab[data-stab]')) {
+    tab.classList.toggle('active', tab.dataset.stab === target);
+  }
+  for (const id of ['models', 'nodes', 'memory', 'appearance', 'security']) {
+    document.getElementById(`stab-${id}`)!.hidden = id !== target;
+  }
+  for (const fbId of [
+    'avatar-save-feedback',
+    'identity-save-feedback',
+    'soul-save-feedback',
+    'memory-save-feedback',
+  ]) {
+    const fbEl = document.getElementById(fbId);
+    if (fbEl) fbEl.textContent = '';
+  }
+  applyAssistantIdentity({
+    name: currentAssistantName,
+    welcomeTitle: currentWelcomeTitle,
+    avatarUrl: currentAvatarRawUrl,
+  });
+  editingMachineId = null;
+  renderModelRuntimeCard();
+  renderProviderChoiceCards();
+  renderSettingsMachinesList();
+  if (target === 'security') renderSecurityMonitorView();
+  // Open modal synchronously in 0ms without blocking on network
+  if (!settingsDialog.open) settingsDialog.showModal();
+  void loadSettingsData();
+}
+
+function setupSidebarCollapseAndSections(): void {
+  const shell = document.getElementById('workspace-shell')!;
+  const expandBtn = document.getElementById('btn-expand-sidebar') as HTMLButtonElement | null;
+  const collapseBtn = document.getElementById('btn-collapse-sidebar') as HTMLButtonElement | null;
+
+  const setCollapsed = (collapsed: boolean, persist: boolean = true) => {
+    shell.classList.toggle('sidebar-collapsed', collapsed);
+    if (expandBtn) expandBtn.hidden = !collapsed;
+    if (persist) {
+      localStorage.setItem('dva_sidebar_collapsed', collapsed ? '1' : '0');
+    }
+  };
+
+  const savedCollapsed = localStorage.getItem('dva_sidebar_collapsed') === '1';
+  setCollapsed(savedCollapsed, false);
+
+  collapseBtn?.addEventListener('click', () => setCollapsed(true));
+  expandBtn?.addEventListener('click', () => setCollapsed(false));
+
+  document.addEventListener('keydown', (ev) => {
+    if ((ev.metaKey || ev.ctrlKey) && (ev.key === '\\' || ev.key.toLowerCase() === 'b')) {
+      const tag = (ev.target as HTMLElement)?.tagName;
+      if (ev.key.toLowerCase() === 'b' && (tag === 'INPUT' || tag === 'TEXTAREA')) return;
+      ev.preventDefault();
+      setCollapsed(!shell.classList.contains('sidebar-collapsed'));
+    }
+  });
+
+  for (const secId of ['sec-tasks', 'sec-convs'] as const) {
+    const details = document.getElementById(secId) as HTMLDetailsElement | null;
+    if (!details) continue;
+    const storageKey = `dva_${secId}_open`;
+    if (localStorage.getItem(storageKey) === '0') {
+      details.open = false;
+    }
+    details.addEventListener('toggle', () => {
+      localStorage.setItem(storageKey, details.open ? '1' : '0');
+    });
+  }
+}
+
+async function init(): Promise<void> {
+  applyAssistantIdentity({
+    name: currentAssistantName,
+    welcomeTitle: currentWelcomeTitle,
+    avatarUrl: currentAvatarRawUrl,
+  });
+  installDialogClosedByFallback();
+  setupSidebarResizer();
+  setupSidebarCollapseAndSections();
+  setupMobileViewportAndDrawer();
+
+  for (const dlg of document.querySelectorAll<HTMLDialogElement>('dialog')) {
+    dlg.addEventListener('close', () => {
+      dlg.returnValue = '';
+    });
+  }
+
+  document.getElementById('btn-open-sidebar')?.addEventListener('click', () => {
+    setMobileSidebarOpen(true);
+  });
+  document.getElementById('btn-close-sidebar')?.addEventListener('click', () => {
+    setMobileSidebarOpen(false);
+  });
+  document.getElementById('btn-h5-open-composer')?.addEventListener('click', () => {
+    setMobileComposerOpen(true, { focus: true });
+  });
+  document.getElementById('btn-h5-close-composer')?.addEventListener('click', () => {
+    setMobileComposerOpen(false);
+  });
+  document.getElementById('btn-h5-stop')?.addEventListener('click', () => {
+    cancelActiveInboundGeneration();
+  });
+  document.getElementById('chat-scroll')?.addEventListener('click', (ev) => {
+    if (!isMobileViewport()) return;
+    const wrap = document.getElementById('composer-wrap');
+    if (!wrap?.classList.contains('is-mobile-open')) return;
+    const target = ev.target instanceof Element ? ev.target : null;
+    if (target?.closest('button, a, summary, input, textarea, [data-reply-task]')) return;
+    const inputEl = document.getElementById('dispatch-input') as HTMLTextAreaElement | null;
+    if (!inputEl?.value.trim() && pendingComposerAttachments.length === 0 && !replyTargetTaskId) {
+      setMobileComposerOpen(false);
+    }
+  });
+
+  // Lightbox backdrop / stage click to close
+  document.getElementById('lightbox-stage')?.addEventListener('click', (ev) => {
+    if (ev.target === ev.currentTarget) {
+      (document.getElementById('image-lightbox-dialog') as HTMLDialogElement | null)?.close();
+    }
+  });
+
+  // Brand & New Chat actions (creates new conversation without deleting history)
+  document.getElementById('brand-home')?.addEventListener('click', () => {
+    startNewConversation();
+  });
+
+  document.getElementById('btn-new-chat')?.addEventListener('click', () => {
+    startNewConversation();
+  });
+
+  document.getElementById('sidebar')?.addEventListener('click', (ev) => {
+    const target = ev.target as HTMLElement;
+    const delTaskBtn = target.closest<HTMLButtonElement>('[data-del-task]');
+    if (delTaskBtn?.dataset.delTask) {
+      ev.stopPropagation();
+      const taskId = delTaskBtn.dataset.delTask;
+      // 0ms optimistic removal
+      state.tasks = state.tasks.filter((t) => t.taskId !== taskId && t.parentTaskId !== taskId);
+      threadCache.delete(taskId);
+      if (activeThreadId === taskId) {
+        startNewConversation();
+      }
+      renderSidebar();
+      renderStageHeader();
+      void apiFetch(`/api/v1/tasks/${encodeURIComponent(taskId)}`, { method: 'DELETE' });
+      return;
+    }
+
+    const delBtn = target.closest<HTMLButtonElement>('[data-del-conv]');
+    if (delBtn?.dataset.delConv) {
+      ev.stopPropagation();
+      const convId = delBtn.dataset.delConv;
+      // 0ms optimistic removal of conversation AND all tasks belonging to this conversation (prevents orphan task resurrection!)
+      const removedRootIds = new Set(
+        state.tasks.filter((t) => t.originConversationId === convId).map((t) => t.taskId),
+      );
+      state.conversations = state.conversations.filter((c) => c.conversationId !== convId);
+      state.tasks = state.tasks.filter(
+        (t) =>
+          t.originConversationId !== convId &&
+          !removedRootIds.has(t.taskId) &&
+          !(t.parentTaskId && removedRootIds.has(t.parentTaskId)),
+      );
+      threadCache.delete(convId);
+      for (const tid of removedRootIds) {
+        threadCache.delete(tid);
+        inlineTaskDetailsCache.delete(tid);
+        inlineTaskOpenOverrides.delete(tid);
+        inlineTraceOpenOverrides.delete(tid);
+      }
+      if (activeThreadId === convId || removedRootIds.has(activeThreadId)) {
+        startNewConversation();
+      }
+      renderSidebar();
+      renderStageHeader();
+      void apiFetch(`/api/v1/conversations/${encodeURIComponent(convId)}`, { method: 'DELETE' });
+      return;
+    }
+
+    const btn = target.closest<HTMLButtonElement>('[data-thread]');
+    if (btn?.dataset.thread) {
+      void selectThread(btn.dataset.thread);
+    }
+  });
+
+  // Starter chips
+  document.querySelector('.starter-chips')?.addEventListener('click', (ev) => {
+    if (getActiveStreamForThread(activeThreadId)) return;
+    const chip = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-prompt]');
+    if (!chip?.dataset.prompt) return;
+    const inp = document.getElementById('dispatch-input') as HTMLTextAreaElement;
+    inp.value = chip.dataset.prompt;
+    (document.getElementById('dispatch-form') as HTMLFormElement).requestSubmit();
+  });
+
+  // Stage Header Task Actions
+  document.getElementById('btn-stage-retry')?.addEventListener('click', () => {
+    if (isTaskThread()) void triggerTaskRetry(activeThreadId);
+  });
+
+  document.getElementById('btn-stage-diff')?.addEventListener('click', () => {
+    if (!isTaskThread()) return;
+    if (inspectorOpen) {
+      closeInspectorPane(true);
+    } else {
+      inspectorDiffCache = null;
+      void openInspectorPane(activeThreadId);
+    }
+  });
+
+  document.getElementById('btn-close-inspector')?.addEventListener('click', () => {
+    closeInspectorPane(true);
+  });
+
+  document.getElementById('inspector-mode-tabs')?.addEventListener('click', (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-imode]');
+    if (!btn?.dataset.imode) return;
+    inspectorMode = btn.dataset.imode === 'diff' ? 'diff' : 'preview';
+    renderInspectorPane();
+  });
+
+  document.getElementById('inspector-files-strip')?.addEventListener('click', (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-select-ifile]');
+    if (!btn?.dataset.selectIfile) return;
+    inspectorSelectedPath = btn.dataset.selectIfile;
+    const sel = inspectorDiffCache?.files.find((f) => f.path === inspectorSelectedPath);
+    if (sel) {
+      inspectorMode = sel.status === 'added' || /\.mdx?$/i.test(sel.path) ? 'preview' : 'diff';
+    }
+    renderInspectorPane();
+  });
+
+  document.getElementById('btn-inspector-rework')?.addEventListener('click', async () => {
+    const targetTaskId = inspectorLoadedTaskId || (isTaskThread() ? activeThreadId : '');
+    if (!targetTaskId) return;
+    const inp = document.getElementById('inspector-rework-input') as HTMLInputElement;
+    const fb = document.getElementById('inspector-feedback')!;
+    const promptVal = inp.value.trim();
+    if (!promptVal && currentLineComments.length === 0) {
+      inp.focus();
+      return;
+    }
+    fb.hidden = false;
+    fb.textContent = '正在提交返工…';
+    const r = await apiFetch(`/api/v1/tasks/${encodeURIComponent(targetTaskId)}/rework`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: promptVal, lineComments: currentLineComments }),
+    });
+    if (!r.ok) {
+      const errBody = (await r.json().catch(() => ({}))) as { error?: string };
+      fb.textContent = errBody.error || `返工请求失败 · HTTP ${r.status}`;
+      return;
+    }
+    inp.value = '';
+    currentLineComments = [];
+    closeInspectorPane(false);
+    await refreshAll();
+  });
+
+  document.getElementById('btn-inspector-merge')?.addEventListener('click', async () => {
+    const targetTaskId = inspectorLoadedTaskId || (isTaskThread() ? activeThreadId : '');
+    if (!targetTaskId) return;
+    const fb = document.getElementById('inspector-feedback')!;
+    fb.hidden = false;
+    fb.textContent = '正在合并分支…';
+    const r = await apiFetch(`/api/v1/tasks/${encodeURIComponent(targetTaskId)}/merge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cleanupWorktree: true }),
+    });
+    const out = (await r.json().catch(() => ({ merged: false, message: '合并失败' }))) as {
+      merged: boolean;
+      message: string;
+    };
+    fb.textContent = out.message;
+    if (out.merged) {
+      setTimeout(() => {
+        void refreshAll();
+      }, 600);
+    }
+  });
+
+  document.getElementById('btn-stage-stop')?.addEventListener('click', async () => {
+    if (!isTaskThread()) return;
+    const res = await apiFetch(`/api/v1/tasks/${encodeURIComponent(activeThreadId)}/interrupt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'Stopped from Web UI' }),
+    });
+    if (!res.ok) {
+      showBannerError(`停止任务失败 · HTTP ${res.status}`);
+    }
+    await refreshAll();
+  });
+
+  // Settings Modal & Composer Model Switcher Menu
+  document.getElementById('btn-open-settings')?.addEventListener('click', () => {
+    openSettingsTab('models');
+  });
+
+  document.getElementById('btn-composer-model')?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    const menu = document.getElementById('composer-model-menu');
+    const pill = document.getElementById('btn-composer-model') as HTMLButtonElement | null;
+    if (!menu || !pill) return;
+    const willOpen = menu.hidden;
+    if (!willOpen) {
+      closeComposerModelMenu(false);
+      return;
+    }
+    renderComposerModelMenu();
+    menu.hidden = false;
+    pill.setAttribute('aria-expanded', 'true');
+    if (ev.detail === 0) {
+      menu.querySelector<HTMLButtonElement>('button')?.focus();
+    }
+  });
+
+  document.getElementById('btn-composer-model')?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+      ev.preventDefault();
+      const menu = document.getElementById('composer-model-menu');
+      const pill = document.getElementById('btn-composer-model') as HTMLButtonElement | null;
+      if (!menu || !pill) return;
+      renderComposerModelMenu();
+      menu.hidden = false;
+      pill.setAttribute('aria-expanded', 'true');
+      const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('button'));
+      (ev.key === 'ArrowUp' ? items[items.length - 1] : items[0])?.focus();
+    } else if (ev.key === 'Escape') {
+      closeComposerModelMenu(true);
+    }
+  });
+
+  document.getElementById('composer-model-menu')?.addEventListener('keydown', (ev) => {
+    const menu = document.getElementById('composer-model-menu');
+    if (!menu) return;
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeComposerModelMenu(true);
+      return;
+    }
+    if (ev.key === 'Tab') {
+      closeComposerModelMenu(false);
+      return;
+    }
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(ev.key)) return;
+    if ('focusGroup' in HTMLElement.prototype) return;
+    const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('button'));
+    if (items.length === 0) return;
+    const cur = items.indexOf(document.activeElement as HTMLButtonElement);
+    const nextIdx =
+      ev.key === 'Home'
+        ? 0
+        : ev.key === 'End'
+          ? items.length - 1
+          : (cur + (ev.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length;
+    ev.preventDefault();
+    items[nextIdx]?.focus();
+  });
+
+  document.getElementById('composer-model-menu')?.addEventListener('click', async (ev) => {
+    const openCfg = (ev.target as HTMLElement).closest<HTMLButtonElement>(
+      '[data-open-model-settings]',
+    );
+    if (openCfg) {
+      closeComposerModelMenu(false);
+      openSettingsTab('models');
+      return;
+    }
+
+    const switchBtn = (ev.target as HTMLElement).closest<HTMLButtonElement>(
+      '[data-quick-switch-provider]',
+    );
+    if (!switchBtn?.dataset.quickSwitchProvider) return;
+    const targetProv = switchBtn.dataset.quickSwitchProvider;
+    closeComposerModelMenu(false);
+
+    const providers =
+      modelProvidersCache.length > 0 ? modelProvidersCache : state.brainProviders ?? [];
+    const choice = providers.find((p) => p.id === targetProv);
+    const targetModel =
+      targetProv === 'codex'
+        ? choice?.savedModel || 'codex-default'
+        : choice?.savedModel || choice?.defaultModel || 'default';
+    const plannerModel =
+      targetProv === 'deepseek' && targetModel === 'deepseek-chat'
+        ? 'deepseek-reasoner'
+        : targetProv === 'gemini' && targetModel === 'gemini-4-hydrogen-low'
+          ? 'gemini-4-neon-medium'
+          : targetModel;
+
+    const res = await apiFetch('/api/v1/settings/models', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        activate: true,
+        router: {
+          provider: targetProv,
+          model: targetModel,
+          base_url: choice?.savedBaseUrl || '',
+          api_key: '__KEEP__',
+        },
+        planner: {
+          provider: targetProv,
+          model: plannerModel,
+          base_url: choice?.savedBaseUrl || '',
+          api_key: '__KEEP__',
+        },
+      }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as {
+        runtime?: BrainRuntimeSnapshot;
+        providers?: BrainProviderChoice[];
+      };
+      savedRouterProvider = targetProv;
+      if (data.runtime) state.brainRuntime = data.runtime;
+      if (data.providers) {
+        modelProvidersCache = data.providers;
+        state.brainProviders = data.providers;
+      }
+      renderComposerModelBadge();
+    }
+  });
+
+  document.addEventListener('pointerdown', (ev) => {
+    const wrap = document.getElementById('composer-model-wrap');
+    if (wrap && !wrap.contains(ev.target as Node)) {
+      closeComposerModelMenu(false);
+    }
+  });
+
+  document.addEventListener('click', (ev) => {
+    const target = ev.target as HTMLElement;
+    const openNodesBtn = target.closest<HTMLElement>('[data-open-nodes]');
+    if (openNodesBtn) {
+      openSettingsTab('nodes');
+      return;
+    }
+    // Support clicking [data-goto-thread] inside .stage-header & #collab-tabs-bar
+    const headerGoto = target.closest<HTMLElement>(
+      '.stage-header [data-goto-thread], #collab-tabs-bar [data-goto-thread]',
+    );
+    if (headerGoto?.dataset.gotoThread) {
+      void selectThread(headerGoto.dataset.gotoThread);
+    }
+  });
+
+  document.querySelector('.settings-tabs')?.addEventListener('click', (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-stab]');
+    if (!btn?.dataset.stab) return;
+    const target = btn.dataset.stab;
+    for (const tab of document.querySelectorAll<HTMLButtonElement>('.settings-tab[data-stab]')) {
+      tab.classList.toggle('active', tab.dataset.stab === target);
+    }
+    for (const id of ['models', 'nodes', 'memory', 'appearance', 'security']) {
+      document.getElementById(`stab-${id}`)!.hidden = id !== target;
+    }
+    if (target === 'security') renderSecurityMonitorView();
+  });
+
+  // Security Audit Filter, Session Revocation, Digest Email & SMTP Configuration
+  document.getElementById('audit-filter-bar')?.addEventListener('click', (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-audit-cat]');
+    if (!btn?.dataset.auditCat) return;
+    activeAuditFilter = btn.dataset.auditCat;
+    renderSecurityMonitorView();
+  });
+
+  document.getElementById('security-sessions-list')?.addEventListener('click', async (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-revoke-session]');
+    if (!btn?.dataset.revokeSession) return;
+    const sid = btn.dataset.revokeSession;
+    securitySessionsCache = securitySessionsCache.filter((s) => s.sessionId !== sid);
+    renderSecurityMonitorView();
+    await apiFetch(`/api/v1/security/sessions/${encodeURIComponent(sid)}`, { method: 'DELETE' });
+    await loadSettingsData();
+  });
+
+  document.getElementById('btn-logout-current')?.addEventListener('click', async () => {
+    await apiFetch('/api/v1/auth/logout', { method: 'POST' }).catch(() => undefined);
+    sessionToken = '';
+    localStorage.removeItem('dva_session_token');
+    if (globalEventSource) {
+      globalEventSource.close();
+      globalEventSource = null;
+    }
+    (document.getElementById('settings-dialog') as HTMLDialogElement).close();
+    setOtpStep('email');
+    await openLoginDialog();
+  });
+
+  document.getElementById('smtp-presets-bar')?.addEventListener('click', (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-smtp-preset]');
+    if (!btn?.dataset.smtpPreset) return;
+    const hostInp = document.getElementById('sec-smtp-host') as HTMLInputElement;
+    const portInp = document.getElementById('sec-smtp-port') as HTMLInputElement;
+    const userInp = document.getElementById('sec-smtp-user') as HTMLInputElement;
+    if (btn.dataset.smtpPreset === 'qq') {
+      hostInp.value = 'smtp.qq.com';
+      portInp.value = '465';
+      userInp.placeholder = 'yourname@qq.com';
+    } else if (btn.dataset.smtpPreset === 'gmail') {
+      hostInp.value = 'smtp.gmail.com';
+      portInp.value = '465';
+      userInp.placeholder = 'yourname@gmail.com';
+    }
+  });
+
+  const smtpPassEl = document.getElementById('sec-smtp-pass') as HTMLInputElement | null;
+  if (smtpPassEl) {
+    const markSmtpPassEdited = (ev: Event) => {
+      if (ev.isTrusted) smtpPassUserEdited = true;
+    };
+    smtpPassEl.addEventListener('beforeinput', markSmtpPassEdited);
+    smtpPassEl.addEventListener('paste', markSmtpPassEdited);
+    smtpPassEl.addEventListener('drop', markSmtpPassEdited);
+    smtpPassEl.addEventListener('input', () => {
+      if (!smtpPassEl.value.trim()) smtpPassUserEdited = false;
+    });
+  }
+
+  const collectSecurityFormPayload = () => {
+    const allowedEmails = (document.getElementById('sec-allowed-emails') as HTMLInputElement).value
+      .split(/[,，;\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const recipients = (document.getElementById('sec-report-recipients') as HTMLInputElement).value
+      .split(/[,，;\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const port = Number((document.getElementById('sec-smtp-port') as HTMLInputElement).value) || 465;
+    const rawPass = smtpPassUserEdited
+      ? (document.getElementById('sec-smtp-pass') as HTMLInputElement).value.trim()
+      : '';
+    return {
+      allowedEmails,
+      sessionTtlDays:
+        Number((document.getElementById('sec-session-days') as HTMLInputElement).value) || 7,
+      smtp: {
+        host: (document.getElementById('sec-smtp-host') as HTMLInputElement).value.trim(),
+        port,
+        secure: port === 465,
+        user: (document.getElementById('sec-smtp-user') as HTMLInputElement).value.trim(),
+        pass: rawPass || '__KEEP__',
+      },
+      reporting: {
+        recipients,
+        notifyOnLogin: (document.getElementById('sec-notify-login') as HTMLInputElement).checked,
+        notifyOnTaskDone: (document.getElementById('sec-notify-done') as HTMLInputElement).checked,
+        notifyOnTaskFailed: (document.getElementById('sec-notify-failed') as HTMLInputElement).checked,
+        notifyOnHighRiskHitl: (document.getElementById('sec-notify-hitl') as HTMLInputElement).checked,
+      },
+    };
+  };
+
+  document.getElementById('security-settings-form')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const fb = document.getElementById('security-save-feedback')!;
+    fb.textContent = '保存中…';
+    const payload = collectSecurityFormPayload();
+    const r = await apiFetch('/api/v1/security/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const out = (await r.json().catch(() => ({}))) as {
+      ok?: boolean;
+      smtpConfigured?: boolean;
+      error?: string;
+    };
+    if (!r.ok) {
+      fb.textContent = out.error || `保存失败 · HTTP ${r.status}`;
+      return;
+    }
+    (document.getElementById('sec-smtp-pass') as HTMLInputElement).value = '';
+    smtpPassUserEdited = false;
+    fb.textContent = out.smtpConfigured ? '已保存 · 邮箱验证码登录与自动汇报已启用' : '已保存白名单配置';
+    await loadSettingsData();
+  });
+
+  document.getElementById('btn-test-smtp')?.addEventListener('click', async () => {
+    const fb = document.getElementById('security-save-feedback')!;
+    fb.textContent = '正在发送测试邮件…';
+    const payload = collectSecurityFormPayload();
+    const r = await apiFetch('/api/v1/security/smtp/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        to: payload.reporting.recipients[0] || payload.allowedEmails[0] || payload.smtp.user,
+        smtp: payload.smtp,
+      }),
+    });
+    const out = (await r.json().catch(() => ({}))) as { ok?: boolean; detail?: string; error?: string };
+    fb.textContent = r.ok ? out.detail || '测试邮件已发送' : out.error || '发送失败';
+  });
+
+  document.getElementById('btn-send-digest-report')?.addEventListener('click', async () => {
+    const fb = document.getElementById('digest-report-feedback')!;
+    fb.textContent = '发送中…';
+    const r = await apiFetch('/api/v1/security/report/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    const out = (await r.json().catch(() => ({}))) as { ok?: boolean; detail?: string; error?: string };
+    fb.textContent = r.ok ? out.detail || '已发送' : out.error || '发送失败';
+  });
+
+  // Configurable D.va Avatar (Upload, Presets, External URL & Reset)
+  document.getElementById('cfg-avatar-preview')?.addEventListener('click', () => {
+    (document.getElementById('cfg-avatar-file') as HTMLInputElement | null)?.click();
+  });
+
+  document.getElementById('cfg-avatar-file')?.addEventListener('change', async (ev) => {
+    const input = ev.target as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) return;
+    const fb = document.getElementById('avatar-save-feedback');
+    try {
+      if (fb) fb.textContent = '处理中…';
+      const dataUrl = await resizeAvatarFileToDataUrl(file);
+      await saveCustomAvatar(dataUrl);
+    } catch (err) {
+      if (fb) fb.textContent = err instanceof Error ? err.message : '图片处理失败';
+    }
+  });
+
+  document.getElementById('btn-avatar-reset')?.addEventListener('click', () => {
+    void saveCustomAvatar(DEFAULT_AVATAR_URL);
+  });
+
+  document.getElementById('avatar-presets-bar')?.addEventListener('click', (ev) => {
+    const chip = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-avatar-preset]');
+    if (!chip?.dataset.avatarPreset) return;
+    void saveCustomAvatar(chip.dataset.avatarPreset);
+  });
+
+  document.getElementById('btn-avatar-apply-url')?.addEventListener('click', () => {
+    const urlInp = document.getElementById('cfg-avatar-url') as HTMLInputElement | null;
+    const val = urlInp?.value.trim() || '';
+    if (!val) {
+      urlInp?.focus();
+      return;
+    }
+    const fb = document.getElementById('avatar-save-feedback');
+    if (!/^https?:\/\//i.test(val)) {
+      if (fb) fb.textContent = '请输入以 http:// 或 https:// 开头的图片链接';
+      return;
+    }
+    const probe = new Image();
+    if (fb) fb.textContent = '校验图片中…';
+    probe.onload = () => {
+      void saveCustomAvatar(val);
+    };
+    probe.onerror = () => {
+      if (fb) fb.textContent = '图片链接无法加载，请检查地址';
+    };
+    probe.src = val;
+  });
+
+  // Client Machine Governance Controls (Compliance Toggle & Local Manager Selector)
+  document.getElementById('machines-list')?.addEventListener('change', async (ev) => {
+    const target = ev.target as HTMLElement;
+    if (target instanceof HTMLInputElement && target.dataset.toggleCompliance) {
+      const machineId = target.dataset.toggleCompliance;
+      const nextVal = target.checked;
+      const m = state.machines.find((x) => x.machineId === machineId);
+      if (m) m.dataCompliance = nextVal;
+      renderSettingsMachinesList();
+      renderMessages();
+      const res = await apiFetch(`/api/v1/machines/${encodeURIComponent(machineId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dataCompliance: nextVal }),
+      });
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        showBannerError(errBody.error || `更新数据合规配置失败 · HTTP ${res.status}`);
+        await refreshAll();
+        renderSettingsMachinesList();
+      }
+      return;
+    }
+
+    if (target instanceof HTMLSelectElement && target.dataset.selectManager) {
+      const machineId = target.dataset.selectManager;
+      const nextMgr = target.value || 'auto';
+      const m = state.machines.find((x) => x.machineId === machineId);
+      if (m) m.managerAgent = nextMgr;
+      const res = await apiFetch(`/api/v1/machines/${encodeURIComponent(machineId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ managerAgent: nextMgr }),
+      });
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        showBannerError(errBody.error || `更新本机 Manager 失败 · HTTP ${res.status}`);
+        await refreshAll();
+        renderSettingsMachinesList();
+      }
+    }
+  });
+
+  document.getElementById('btn-cancel-reply-task')?.addEventListener('click', () => {
+    setReplyTargetTask(null);
+  });
+
+  // Client Machine Inline Renaming & 1-Click Remote Upgrade
+  document.getElementById('machines-list')?.addEventListener('click', async (ev) => {
+    const target = ev.target as HTMLElement;
+    const upgBtn = target.closest<HTMLButtonElement>('[data-upgrade-machine]');
+    if (upgBtn?.dataset.upgradeMachine) {
+      const machineId = upgBtn.dataset.upgradeMachine;
+      const origLabel = upgBtn.textContent || '升级客户端';
+      upgBtn.disabled = true;
+      upgBtn.textContent = '触发中…';
+      try {
+        const res = await apiFetch(`/api/v1/machines/${encodeURIComponent(machineId)}/upgrade`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+        const out = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          needsManualOnce?: boolean;
+          upgradeCommand?: string;
+          message?: string;
+        };
+        const box = document.getElementById('pair-wizard-box')!;
+        if (out.ok) {
+          box.hidden = false;
+          box.innerHTML = `<div class="pair-box-head">
+            <span>${escapeHtml(out.message || '已触发后台热升级，稍后自动重连')}</span>
+            <button type="button" class="icon-btn" id="btn-close-pair-box" aria-label="关闭">✕</button>
+          </div>`;
+          document.getElementById('btn-close-pair-box')?.addEventListener('click', () => {
+            box.hidden = true;
+          });
+        } else if (out.upgradeCommand) {
+          const cmd = out.upgradeCommand;
+          box.hidden = false;
+          box.innerHTML = `
+            <div class="pair-box-head">
+              <span>${escapeHtml(out.message || '在目标客户端终端执行以下免重配升级命令')}</span>
+              <div class="row-actions">
+                <button type="button" class="btn-secondary btn-xs" id="btn-copy-pair-cmd">复制升级命令</button>
+                <button type="button" class="icon-btn" id="btn-close-pair-box" aria-label="关闭">✕</button>
+              </div>
+            </div>
+            <code class="cmd-box" id="pair-cmd-text">${escapeHtml(cmd)}</code>
+          `;
+          document.getElementById('btn-copy-pair-cmd')?.addEventListener('click', (e) => {
+            const b = e.currentTarget as HTMLButtonElement;
+            void navigator.clipboard?.writeText(cmd).then(() => {
+              b.textContent = '已复制';
+              setTimeout(() => {
+                b.textContent = '复制升级命令';
+              }, 1600);
+            });
+          });
+          document.getElementById('btn-close-pair-box')?.addEventListener('click', () => {
+            box.hidden = true;
+          });
+        }
+      } finally {
+        upgBtn.disabled = false;
+        upgBtn.textContent = origLabel;
+      }
+      return;
+    }
+
+    const startBtn = target.closest<HTMLButtonElement>('[data-start-rename]');
+    if (startBtn?.dataset.startRename) {
+      editingMachineId = startBtn.dataset.startRename;
+      renderSettingsMachinesList();
+      (document.getElementById('rename-machine-input') as HTMLInputElement | null)?.focus();
+      return;
+    }
+
+    if (target.closest<HTMLButtonElement>('[data-cancel-rename]')) {
+      editingMachineId = null;
+      renderSettingsMachinesList();
+      return;
+    }
+
+    const saveBtn = target.closest<HTMLButtonElement>('[data-save-rename]');
+    if (saveBtn?.dataset.saveRename) {
+      const machineId = saveBtn.dataset.saveRename;
+      const val = (document.getElementById('rename-machine-input') as HTMLInputElement | null)?.value.trim();
+      if (!val) return;
+      const res = await apiFetch(`/api/v1/machines/${encodeURIComponent(machineId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ displayName: val }),
+      });
+      if (res.ok) {
+        editingMachineId = null;
+        await refreshAll();
+        renderSettingsMachinesList();
+      }
+    }
+  });
+
+  // 1-Line Client Onboarding Pairing Wizard
+  document.getElementById('btn-generate-pair')?.addEventListener('click', async () => {
+    const res = await apiFetch('/api/v1/pairing/code', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    if (!res.ok) return;
+    const data = (await res.json()) as { code: string };
+    const hubUrl = publicHubBaseUrl();
+    const oneLiner = `curl -fsSL ${hubUrl}/install-node.sh | bash -s -- ${data.code}`;
+
+    const box = document.getElementById('pair-wizard-box')!;
+    box.hidden = false;
+    box.innerHTML = `
+      <div class="pair-box-head">
+        <span>配对码 <strong>${escapeHtml(data.code)}</strong> · 5 分钟内有效</span>
+        <div class="row-actions">
+          <button type="button" class="btn-secondary btn-xs" id="btn-copy-pair-cmd">复制命令</button>
+          <button type="button" class="icon-btn" id="btn-close-pair-box" aria-label="关闭">✕</button>
+        </div>
+      </div>
+      <code class="cmd-box" id="pair-cmd-text">${escapeHtml(oneLiner)}</code>
+    `;
+    document.getElementById('btn-copy-pair-cmd')?.addEventListener('click', (ev) => {
+      const btn = ev.currentTarget as HTMLButtonElement;
+      void navigator.clipboard?.writeText(oneLiner).then(() => {
+        btn.textContent = '已复制';
+        setTimeout(() => {
+          btn.textContent = '复制命令';
+        }, 1600);
+      });
+    });
+    document.getElementById('btn-close-pair-box')?.addEventListener('click', () => {
+      box.hidden = true;
+    });
+  });
+
+  document.getElementById('btn-send')?.addEventListener('click', (ev) => {
+    if (getActiveStreamForThread(activeThreadId)) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      cancelActiveInboundGeneration(activeThreadId);
+    }
+  });
+
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      const sidebar = document.getElementById('sidebar');
+      if (sidebar?.classList.contains('open')) {
+        ev.preventDefault();
+        setMobileSidebarOpen(false);
+        return;
+      }
+      if (inspectorOpen && window.innerWidth <= 820) {
+        ev.preventDefault();
+        closeInspectorPane(true);
+        return;
+      }
+      if (isMobileViewport() && document.getElementById('composer-wrap')?.classList.contains('is-mobile-open')) {
+        ev.preventDefault();
+        setMobileComposerOpen(false);
+        return;
+      }
+      if (getActiveStreamForThread(activeThreadId)) {
+        const anyDialogOpen = Array.from(document.querySelectorAll<HTMLDialogElement>('dialog')).some(
+          (d) => d.open,
+        );
+        if (!anyDialogOpen) {
+          ev.preventDefault();
+          cancelActiveInboundGeneration(activeThreadId);
+        }
+      }
+    }
+  });
+
+  // Image Attachment Picker (native <label> + overlay <input type="file"> for 100% iOS/Android H5 compatibility), Paste & Drag-and-Drop
+  const imageInput = document.getElementById('composer-image-input') as HTMLInputElement | null;
+  imageInput?.addEventListener('change', () => {
+    if (imageInput.files && imageInput.files.length > 0) {
+      void uploadComposerFiles(imageInput.files, { fromPicker: true });
+      imageInput.value = '';
+    }
+  });
+  document.getElementById('composer-attachments-strip')?.addEventListener('click', (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-remove-att]');
+    if (!btn?.dataset.removeAtt) return;
+    const id = btn.dataset.removeAtt;
+    const removed = pendingComposerAttachments.find((x) => x.localId === id);
+    if (removed?.previewUrl.startsWith('blob:')) {
+      URL.revokeObjectURL(removed.previewUrl);
+    }
+    pendingComposerAttachments = pendingComposerAttachments.filter((x) => x.localId !== id);
+    renderComposerAttachmentsStrip();
+  });
+
+  const dispatchFormEl = document.getElementById('dispatch-form') as HTMLFormElement | null;
+  if (dispatchFormEl) {
+    let dragDepth = 0;
+    dispatchFormEl.addEventListener('dragenter', (ev) => {
+      if (!ev.dataTransfer?.types?.includes('Files')) return;
+      ev.preventDefault();
+      dragDepth++;
+      dispatchFormEl.classList.add('is-dragover');
+    });
+    dispatchFormEl.addEventListener('dragover', (ev) => {
+      if (!ev.dataTransfer?.types?.includes('Files')) return;
+      ev.preventDefault();
+    });
+    dispatchFormEl.addEventListener('dragleave', () => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) dispatchFormEl.classList.remove('is-dragover');
+    });
+    dispatchFormEl.addEventListener('drop', (ev) => {
+      dragDepth = 0;
+      dispatchFormEl.classList.remove('is-dragover');
+      if (ev.dataTransfer?.files && ev.dataTransfer.files.length > 0) {
+        ev.preventDefault();
+        void uploadComposerFiles(ev.dataTransfer.files);
+      }
+    });
+  }
+
+  // Auto-resize Composer, Full-Card Click-to-Focus & IME-safe Enter Submit
+  const dispatchInput = document.getElementById('dispatch-input') as HTMLTextAreaElement;
+  dispatchInput.addEventListener('paste', (ev) => {
+    const items = ev.clipboardData?.items;
+    if (!items) return;
+    const imageFiles: File[] = [];
+    for (const item of Array.from(items)) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const f = item.getAsFile();
+        if (f) imageFiles.push(f);
+      }
+    }
+    if (imageFiles.length > 0) {
+      ev.preventDefault();
+      void uploadComposerFiles(imageFiles);
+    }
+  });
+  document.getElementById('dispatch-form')?.addEventListener('click', (ev) => {
+    const el = ev.target instanceof Element ? ev.target : null;
+    if (!el || el.closest('button, label, input, .composer-attach-btn, .composer-model-wrap, .composer-attachments-strip, textarea')) return;
+    dispatchInput.focus();
+  });
+  const supportsFieldSizing = CSS.supports('field-sizing', 'content');
+  if (!supportsFieldSizing) {
+    dispatchInput.addEventListener('input', () => {
+      dispatchInput.style.height = 'auto';
+      dispatchInput.style.height = `${Math.min(190, dispatchInput.scrollHeight)}px`;
+    });
+  }
+  dispatchInput.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' && !ev.shiftKey) {
+      ev.preventDefault();
+      if (ev.isComposing || ev.keyCode === 229) {
+        return;
+      }
+      (document.getElementById('dispatch-form') as HTMLFormElement).requestSubmit();
+    }
+  });
+
+  document.getElementById('dispatch-form')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const originThreadId = activeThreadId;
+    if (getActiveStreamForThread(originThreadId)) return;
+    const text = dispatchInput.value.trim();
+    if (pendingComposerAttachments.some((a) => a.status === 'uploading')) {
+      showBannerError('图片仍在上传中，请稍候片刻再发送');
+      return;
+    }
+    const readyAttachments = pendingComposerAttachments
+      .filter((a) => a.status === 'ready' && a.attachment)
+      .map((a) => a.attachment!);
+    if (!text && readyAttachments.length === 0) return;
+
+    dispatchInput.value = '';
+    if (!supportsFieldSizing) {
+      dispatchInput.style.height = 'auto';
+    }
+    clearComposerAttachments();
+    if (isMobileViewport()) {
+      setMobileComposerOpen(false);
+    }
+
+    const taskMode = isTaskThread(originThreadId);
+    const targetReplyTaskId = taskMode ? originThreadId : replyTargetTaskId;
+    if (replyTargetTaskId) {
+      setReplyTargetTask(null);
+    }
+    const reqId = `req_${Math.random().toString(36).slice(2, 11)}`;
+    const abortCtrl = new AbortController();
+    let resolvedThreadId = originThreadId;
+    const priorMessageCount = (threadCache.get(originThreadId)?.messages ?? activeMessages).length;
+    clearBannerError();
+
+    const stream: ActiveThreadStream = {
+      requestId: reqId,
+      threadId: resolvedThreadId,
+      thinkingLabel: targetReplyTaskId ? '正在同步指令至客户端' : '思考中',
+      optimisticUserText: text || null,
+      optimisticUserAttachments: readyAttachments,
+      streamingThinkingMd: '',
+      streamingContentMd: '',
+      abortCtrl,
+      userCancelled: false,
+      timedOut: false,
+    };
+    const inboundTimeout = window.setTimeout(() => {
+      stream.timedOut = true;
+      abortCtrl.abort();
+    }, 120_000);
+    registerThreadStream(stream);
+
+    const requestBody = JSON.stringify({
+      requestId: reqId,
+      channel: CLIENT_SOURCE.channel,
+      sourceDeviceId: CLIENT_SOURCE.deviceId,
+      conversationId: taskMode ? null : resolvedThreadId,
+      inputModality: 'text',
+      text,
+      attachmentIds: readyAttachments.map((a) => a.attachmentId),
+      replyToTaskId: targetReplyTaskId,
+    });
+
+    let deferredNetworkError: string | null = null;
+    try {
+      if (activeThreadId === resolvedThreadId) {
+        renderMessages({ forceScrollBottom: true });
+      }
+      const sendInbound = () =>
+        apiFetch('/api/v1/gateway/inbound', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: abortCtrl.signal,
+          body: requestBody,
+        });
+
+      let res: Response;
+      try {
+        res = await sendInbound();
+      } catch (firstErr) {
+        // Mobile H5 radio switch / screen lock can drop an in-flight POST socket; retry once with
+        // the exact same idempotent requestId so Hub reattaches to the running or finished turn.
+        if (!stream.userCancelled && !stream.timedOut && !abortCtrl.signal.aborted) {
+          await new Promise((r) => window.setTimeout(r, 600));
+          if (stream.userCancelled || stream.timedOut || abortCtrl.signal.aborted) {
+            throw firstErr;
+          }
+          ensureSseConnectedAndResync(false);
+          res = await sendInbound();
+        } else {
+          throw firstErr;
+        }
+      }
+
+      if (res.ok) {
+        const out = (await res.json()) as { conversationId?: string | null };
+        if (!taskMode && out.conversationId) {
+          const prevOriginId = resolvedThreadId;
+          resolvedThreadId = out.conversationId;
+          if (activeThreadId === prevOriginId) {
+            activeThreadId = out.conversationId;
+          }
+          remapThreadStreamId(stream, out.conversationId);
+        }
+      } else if (!stream.userCancelled && !abortCtrl.signal.aborted) {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        showBannerError(errBody.error || `发送失败 · HTTP ${res.status}`);
+      }
+    } catch (err) {
+      if (stream.timedOut) {
+        deferredNetworkError = '响应超时，请稍后刷新查看或重试';
+      } else if (!stream.userCancelled && !abortCtrl.signal.aborted && !(err instanceof DOMException && err.name === 'AbortError')) {
+        deferredNetworkError = `网络连接异常：${err instanceof Error ? err.message : String(err)}`;
+      }
+    } finally {
+      window.clearTimeout(inboundTimeout);
+      // Flush any buffered rAF delta, fetch persisted state & thread messages IN PARALLEL with a bounded timeout,
+      // and ALWAYS release ONLY this thread's stream without disturbing any other thread the user switched to.
+      let replyPersistedDespiteDrop = false;
+      try {
+        if (activeThreadId === resolvedThreadId) {
+          updateLiveStreamRowInPlace(true);
+        }
+        const syncSignal = AbortSignal.timeout(8_000);
+        const [stateRes, threadSnap] = await Promise.all([
+          apiFetch('/api/v1/state', { signal: syncSignal }).catch(() => null),
+          Promise.race([
+            fetchAndCacheThreadSnapshot(resolvedThreadId).catch(() => null),
+            new Promise<null>((r) => window.setTimeout(() => r(null), 8_000)),
+          ]),
+        ]);
+        if (stateRes && stateRes.ok) {
+          const data = (await stateRes.json()) as AppState;
+          state.machines = data.machines;
+          state.projects = data.projects;
+          state.tasks = data.tasks;
+          state.conversations = data.conversations || [];
+          state.pendingInteractions = data.pendingInteractions;
+          state.brainSummary = data.brainSummary;
+          state.brainRuntime = data.brainRuntime;
+          if (data.brainProviders) {
+            state.brainProviders = data.brainProviders;
+            if (modelProvidersCache.length === 0) modelProvidersCache = data.brainProviders;
+          }
+          if (data.brainSummary?.routerProvider) {
+            savedRouterProvider = data.brainSummary.routerProvider;
+          }
+          if (data.assistant) applyAssistantIdentity(data.assistant);
+          else if (data.avatarUrl) applyDvaAvatar(data.avatarUrl);
+        }
+        if (threadSnap) {
+          const latestMsg = threadSnap.messages[threadSnap.messages.length - 1];
+          if (
+            threadSnap.messages.length > priorMessageCount &&
+            latestMsg &&
+            latestMsg.role === 'assistant'
+          ) {
+            replyPersistedDespiteDrop = true;
+          }
+          if (activeThreadId === resolvedThreadId) {
+            activeMessages = threadSnap.messages;
+            activeTaskMilestones = threadSnap.milestones;
+            activeTaskSessions = threadSnap.sessions;
+            activeChildTasks = threadSnap.childTasks;
+          }
+        }
+      } finally {
+        clearThreadStream(stream);
+        if (deferredNetworkError && !replyPersistedDespiteDrop && activeThreadId === resolvedThreadId) {
+          showBannerError(deferredNetworkError, () => {
+            ensureSseConnectedAndResync(true);
+          });
+        }
+        renderSidebar();
+        renderStageHeader();
+        if (activeThreadId === resolvedThreadId) {
+          renderMessages();
+        }
+        scheduleBackgroundPrefetch();
+      }
+    }
+  });
+
+  // Track inline task & trace <details> open/close user preferences so live SSE updates never auto-reopen a user-collapsed fold
+  document.getElementById('messages-list')?.addEventListener(
+    'toggle',
+    (ev) => {
+      const details = ev.target;
+      if (!(details instanceof HTMLDetailsElement)) return;
+      if (details.dataset.inlineTaskCard) {
+        const tid = details.dataset.inlineTaskCard;
+        inlineTaskOpenOverrides.set(tid, details.open);
+        if (details.open) {
+          ensureInlineTaskDetailLoaded(tid);
+        }
+      } else if (details.dataset.inlineTraceFold) {
+        inlineTraceOpenOverrides.set(details.dataset.inlineTraceFold, details.open);
+      }
+    },
+    { capture: true },
+  );
+
+  // Delegated inline card clicks inside chat
+  document.getElementById('messages-list')?.addEventListener('click', async (ev) => {
+    const rawTarget = ev.target;
+    const target =
+      rawTarget instanceof HTMLElement
+        ? rawTarget
+        : rawTarget instanceof Element
+          ? (rawTarget as HTMLElement)
+          : (rawTarget as Node | null)?.parentElement ?? null;
+    if (!target) return;
+    const lightboxBtn = target.closest<HTMLButtonElement>('[data-lightbox-src]');
+    if (lightboxBtn?.dataset.lightboxSrc) {
+      openImageLightbox(lightboxBtn.dataset.lightboxSrc, lightboxBtn.dataset.lightboxCaption || '');
+      return;
+    }
+    const retryBtn = target.closest<HTMLButtonElement>('[data-retry-task]');
+    if (retryBtn?.dataset.retryTask) {
+      void triggerTaskRetry(retryBtn.dataset.retryTask, retryBtn);
+      return;
+    }
+    const replyBtn = target.closest<HTMLButtonElement>('[data-reply-task]');
+    if (replyBtn?.dataset.replyTask) {
+      setReplyTargetTask(replyBtn.dataset.replyTask);
+      return;
+    }
+    const copyResumeBtn = target.closest<HTMLButtonElement>('[data-copy-resume-cmd]');
+    if (copyResumeBtn?.dataset.copyResumeCmd) {
+      const cmd = copyResumeBtn.dataset.copyResumeCmd;
+      void navigator.clipboard?.writeText(cmd).then(() => {
+        copyResumeBtn.textContent = '已复制';
+        setTimeout(() => {
+          copyResumeBtn.textContent = '复制续接命令';
+        }, 1600);
+      });
+      return;
+    }
+    const stopBtn = target.closest<HTMLButtonElement>('[data-stop-task]');
+    if (stopBtn?.dataset.stopTask) {
+      const tid = stopBtn.dataset.stopTask;
+      stopBtn.disabled = true;
+      stopBtn.textContent = '终止中…';
+      const cur = state.tasks.find((x) => x.taskId === tid);
+      if (cur) {
+        cur.status = 'parked';
+        patchInlineTaskCardsInPlace(cur);
+        renderSidebar();
+      }
+      const r = await apiFetch(`/api/v1/tasks/${encodeURIComponent(tid)}/interrupt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: 'Stopped from inline task card' }),
+      });
+      if (!r.ok) showBannerError(`终止任务失败 · HTTP ${r.status}`);
+      await refreshAll();
+      return;
+    }
+    const mergeBtn = target.closest<HTMLButtonElement>('[data-merge-task]');
+    if (mergeBtn?.dataset.mergeTask) {
+      const tid = mergeBtn.dataset.mergeTask;
+      mergeBtn.disabled = true;
+      mergeBtn.textContent = '合并中…';
+      const r = await apiFetch(`/api/v1/tasks/${encodeURIComponent(tid)}/merge`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cleanupWorktree: true }),
+      });
+      const out = (await r.json().catch(() => ({ merged: false, message: '合并失败' }))) as {
+        merged: boolean;
+        message: string;
+      };
+      if (!out.merged) {
+        showBannerError(out.message);
+        mergeBtn.disabled = false;
+        mergeBtn.textContent = '合并分支';
+      } else {
+        await refreshAll();
+      }
+      return;
+    }
+    const quickAllowBtn = target.closest<HTMLButtonElement>('[data-quick-hitl-allow]');
+    if (quickAllowBtn?.dataset.quickHitlAllow) {
+      await apiFetch(
+        `/api/v1/interactions/${encodeURIComponent(quickAllowBtn.dataset.quickHitlAllow)}/resolve`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ resolvedBy: 'web', decision: { action: 'allow' } }),
+        },
+      );
+      await refreshAll();
+      return;
+    }
+    const quickDenyBtn = target.closest<HTMLButtonElement>('[data-quick-hitl-deny]');
+    if (quickDenyBtn?.dataset.quickHitlDeny) {
+      await apiFetch(
+        `/api/v1/interactions/${encodeURIComponent(quickDenyBtn.dataset.quickHitlDeny)}/resolve`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ resolvedBy: 'web', decision: { action: 'deny' } }),
+        },
+      );
+      await refreshAll();
+      return;
+    }
+    const gotoBtn = target.closest<HTMLButtonElement>('[data-goto-thread]');
+    if (gotoBtn?.dataset.gotoThread) {
+      void selectThread(gotoBtn.dataset.gotoThread);
+      return;
+    }
+    const hitlBtn = target.closest<HTMLButtonElement>('[data-open-hitl]');
+    if (hitlBtn?.dataset.openHitl) {
+      const found = state.pendingInteractions.find((i) => i.interactionId === hitlBtn.dataset.openHitl);
+      if (found) openHitlModal(found);
+      return;
+    }
+    const fileChipBtn = target.closest<HTMLElement>('[data-open-artifact-file]');
+    if (fileChipBtn?.dataset.openArtifactFile) {
+      const targetTid =
+        fileChipBtn.dataset.artifactTask || (isTaskThread() ? activeThreadId : '');
+      if (targetTid) {
+        void openInspectorPane(targetTid, fileChipBtn.dataset.openArtifactFile);
+      }
+      return;
+    }
+    const revBtn = target.closest<HTMLButtonElement>('[data-review-task]');
+    if (revBtn?.dataset.reviewTask) {
+      void openInspectorPane(revBtn.dataset.reviewTask);
+    }
+  });
+
+  // Auth check & Email OTP / Bootstrap Login
+  const authRes = await apiFetch('/api/v1/auth/status');
+  if (authRes.ok) {
+    const auth = (await authRes.json()) as {
+      authRequired: boolean;
+      authenticated: boolean;
+      authMode?: 'email_otp' | 'bootstrap_token';
+      sessionTtlDays?: number;
+      maskedAllowedEmails?: string[];
+      assistant?: Partial<AssistantIdentity>;
+      avatarUrl?: string;
+    };
+    if (auth.assistant) applyAssistantIdentity(auth.assistant);
+    else if (auth.avatarUrl) applyDvaAvatar(auth.avatarUrl);
+    syncLoginDialogUi(
+      auth.authMode || 'email_otp',
+      auth.sessionTtlDays || 7,
+      auth.maskedAllowedEmails || [],
+    );
+    if (auth.authRequired && !auth.authenticated) {
+      (document.getElementById('login-dialog') as HTMLDialogElement).showModal();
+    } else {
+      await refreshAll();
+      connectNamedSse();
+    }
+  }
+
+  const requestEmailOtp = async () => {
+    const emailInp = document.getElementById('login-email-input') as HTMLInputElement;
+    const sendBtn = document.getElementById('btn-send-otp') as HTMLButtonElement;
+    const errEl = document.getElementById('login-error')!;
+    const email = emailInp.value.trim().toLowerCase();
+    if (!email) {
+      emailInp.focus();
+      return;
+    }
+    errEl.hidden = true;
+    sendBtn.disabled = true;
+    sendBtn.textContent = '正在发送…';
+    try {
+      const r = await apiFetch('/api/v1/auth/email/send-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email }),
+      });
+      const out = (await r.json().catch(() => ({}))) as {
+        ok?: boolean;
+        cooldownSec?: number;
+        error?: string;
+      };
+      if (!r.ok) {
+        errEl.hidden = false;
+        errEl.textContent = out.error || '发送验证码失败';
+        return;
+      }
+      otpPendingEmail = email;
+      localStorage.setItem('dva_last_login_email', email);
+      setOtpStep('code');
+      startOtpCooldown(out.cooldownSec || 45);
+    } catch (err) {
+      errEl.hidden = false;
+      errEl.textContent = err instanceof Error ? err.message : '网络连接失败';
+    } finally {
+      sendBtn.disabled = false;
+      sendBtn.textContent = '获取邮箱验证码';
+    }
+  };
+
+  const submitEmailOtpVerify = async () => {
+    const otpInp = document.getElementById('login-otp-input') as HTMLInputElement;
+    const verifyBtn = document.getElementById('btn-verify-otp') as HTMLButtonElement;
+    const errEl = document.getElementById('login-error')!;
+    const code = otpInp.value.trim();
+    if (!/^\d{6}$/.test(code)) {
+      errEl.hidden = false;
+      errEl.textContent = '请输入 6 位数字验证码';
+      return;
+    }
+    errEl.hidden = true;
+    verifyBtn.disabled = true;
+    verifyBtn.textContent = '验证中…';
+    try {
+      const r = await apiFetch('/api/v1/auth/email/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: otpPendingEmail, code }),
+      });
+      const out = (await r.json().catch(() => ({}))) as {
+        authenticated?: boolean;
+        token?: string;
+        error?: string;
+      };
+      if (!r.ok) {
+        errEl.hidden = false;
+        errEl.textContent = out.error || '验证码不正确或已过期';
+        return;
+      }
+      if (out.token) {
+        sessionToken = out.token;
+        localStorage.setItem('dva_session_token', out.token);
+      }
+      otpInp.value = '';
+      setOtpStep('email');
+      (document.getElementById('login-dialog') as HTMLDialogElement).close();
+      await refreshAll();
+      connectNamedSse();
+    } catch (err) {
+      errEl.hidden = false;
+      errEl.textContent = err instanceof Error ? err.message : '网络请求异常';
+    } finally {
+      verifyBtn.disabled = false;
+      verifyBtn.textContent = '验证并登录';
+    }
+  };
+
+  document.getElementById('btn-send-otp')?.addEventListener('click', () => void requestEmailOtp());
+  document.getElementById('login-email-input')?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      void requestEmailOtp();
+    }
+  });
+  document.getElementById('btn-verify-otp')?.addEventListener('click', () => void submitEmailOtpVerify());
+  document.getElementById('login-otp-input')?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      void submitEmailOtpVerify();
+    }
+  });
+  document.getElementById('login-otp-input')?.addEventListener('input', (ev) => {
+    const inp = ev.target as HTMLInputElement;
+    inp.value = inp.value.replace(/\D+/g, '').slice(0, 6);
+    if (inp.value.length === 6) {
+      void submitEmailOtpVerify();
+    }
+  });
+  document.getElementById('btn-change-email')?.addEventListener('click', () => {
+    setOtpStep('email');
+  });
+  document.getElementById('btn-resend-otp')?.addEventListener('click', () => {
+    if (otpResendRemainSec <= 0) void requestEmailOtp();
+  });
+
+  document.getElementById('login-form')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const pwdInput = document.getElementById('login-password') as HTMLInputElement;
+    const errEl = document.getElementById('login-error')!;
+    const r = await apiFetch('/api/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: pwdInput.value.trim(), label: 'web' }),
+    });
+    const data = (await r.json().catch(() => ({}))) as { token?: string; error?: string };
+    if (!r.ok) {
+      errEl.hidden = false;
+      errEl.textContent = data.error || '访问口令不正确';
+      return;
+    }
+    if (data.token) {
+      sessionToken = data.token;
+      localStorage.setItem('dva_session_token', data.token);
+    }
+    errEl.hidden = true;
+    pwdInput.value = '';
+    (document.getElementById('login-dialog') as HTMLDialogElement).close();
+    await refreshAll();
+    connectNamedSse();
+    if (currentAuthMode === 'bootstrap_token') {
+      openSettingsTab('security');
+    }
+  });
+
+  // Model Provider Choice Cards, Quick Picks, Save Profile vs Activate & Test
+  document.getElementById('cfg-router-model')?.addEventListener('input', () => {
+    renderModelQuickPicks();
+  });
+
+  document.getElementById('cfg-router-key')?.addEventListener('input', () => {
+    syncModelActionButtons();
+  });
+
+  document.getElementById('model-presets-bar')?.addEventListener('click', (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-preset]');
+    if (!btn?.dataset.preset) return;
+    selectDraftProvider(btn.dataset.preset, false);
+  });
+
+  document.getElementById('model-quick-picks')?.addEventListener('click', (ev) => {
+    const chip = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-pick-model]');
+    if (!chip) return;
+    const modelInput = document.getElementById('cfg-router-model') as HTMLInputElement | null;
+    if (modelInput) {
+      modelInput.value = chip.dataset.pickModel ?? '';
+      renderModelQuickPicks();
+    }
+  });
+
+  const saveModelSettings = async (activate: boolean): Promise<void> => {
+    const provider =
+      (document.getElementById('cfg-router-provider') as HTMLInputElement).value ||
+      selectedDraftProvider;
+    const rawModel = (document.getElementById('cfg-router-model') as HTMLInputElement).value.trim();
+    const model =
+      provider === 'codex' && !rawModel
+        ? 'codex-default'
+        : rawModel ||
+          modelProvidersCache.find((p) => p.id === provider)?.defaultModel ||
+          'codex-default';
+    const baseUrl = (document.getElementById('cfg-router-url') as HTMLInputElement).value.trim();
+    const routerKey = (document.getElementById('cfg-router-key') as HTMLInputElement).value.trim();
+    const fb = document.getElementById('model-save-feedback')!;
+
+    const choice = modelProvidersCache.find((p) => p.id === provider);
+    if (choice?.needsApiKey && !routerKey && !choice.hasApiKey) {
+      fb.textContent = activate
+        ? '请先填写 API Key 后再启用该模型'
+        : '请先填写 API Key 后再保存配置';
+      (document.getElementById('cfg-router-key') as HTMLInputElement | null)?.focus();
+      return;
+    }
+
+    const plannerModel =
+      provider === 'deepseek' && model === 'deepseek-chat'
+        ? 'deepseek-reasoner'
+        : provider === 'gemini' && model === 'gemini-4-hydrogen-low'
+          ? 'gemini-4-neon-medium'
+          : model;
+
+    fb.textContent = '保存中…';
+    const res = await apiFetch('/api/v1/settings/models', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        activate,
+        router: {
+          provider,
+          model,
+          base_url: baseUrl,
+          api_key: routerKey || '__KEEP__',
+        },
+        planner: {
+          provider,
+          model: plannerModel,
+          base_url: baseUrl,
+          api_key: routerKey || '__KEEP__',
+        },
+      }),
+    });
+
+    const data = (await res.json().catch(() => ({}))) as {
+      error?: string;
+      activated?: boolean;
+      runtime?: BrainRuntimeSnapshot;
+      providers?: BrainProviderChoice[];
+      router?: { provider?: string };
+    };
+    if (!res.ok) {
+      fb.textContent = data.error || `保存失败 · HTTP ${res.status}`;
+      return;
+    }
+
+    (document.getElementById('cfg-router-key') as HTMLInputElement).value = '';
+    if (activate) {
+      savedRouterProvider = provider;
+    } else if (data.router?.provider) {
+      savedRouterProvider = data.router.provider;
+    }
+    if (data.runtime) state.brainRuntime = data.runtime;
+    if (data.providers) {
+      modelProvidersCache = data.providers;
+      state.brainProviders = data.providers;
+    }
+    renderComposerModelBadge();
+    renderModelRuntimeCard();
+    selectDraftProvider(provider, true);
+    const activeLabel = state.brainRuntime?.activeProviderLabel || savedRouterProvider;
+    fb.textContent = activate
+      ? '已保存并设为当前使用'
+      : `配置已保存 · 当前仍使用 ${activeLabel}`;
+  };
+
+  document.getElementById('btn-save-only-model')?.addEventListener('click', () => {
+    void saveModelSettings(false);
+  });
+
+  document.getElementById('model-settings-form')?.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    void saveModelSettings(true);
+  });
+
+  document.getElementById('btn-test-router')?.addEventListener('click', async () => {
+    const fb = document.getElementById('model-save-feedback')!;
+    const provider =
+      (document.getElementById('cfg-router-provider') as HTMLInputElement).value ||
+      selectedDraftProvider;
+    const rawModel = (document.getElementById('cfg-router-model') as HTMLInputElement).value.trim();
+    const model =
+      provider === 'codex' && !rawModel
+        ? 'codex-default'
+        : rawModel ||
+          modelProvidersCache.find((p) => p.id === provider)?.defaultModel ||
+          'codex-default';
+    const baseUrl = (document.getElementById('cfg-router-url') as HTMLInputElement).value.trim();
+    const routerKey = (document.getElementById('cfg-router-key') as HTMLInputElement).value.trim();
+
+    fb.textContent = '测试连接中…';
+    const res = await apiFetch('/api/v1/settings/models/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        slot: 'router',
+        draft: {
+          provider,
+          model,
+          base_url: baseUrl,
+          api_key: routerKey || '__KEEP__',
+        },
+      }),
+    });
+    if (res.ok) {
+      const report = (await res.json()) as { ok: boolean; detail: string; latencyMs: number };
+      fb.textContent = `${report.detail} · ${report.latencyMs}ms`;
+    } else {
+      fb.textContent = `测试失败 · HTTP ${res.status}`;
+    }
+  });
+
+  document.getElementById('cfg-assistant-name')?.addEventListener('input', (ev) => {
+    const val = (ev.target as HTMLInputElement).value.trim() || 'D.va';
+    const welcomeInp = document.getElementById('cfg-assistant-welcome') as HTMLInputElement | null;
+    if (welcomeInp) {
+      welcomeInp.placeholder = `嗨，我是 ${val}`;
+    }
+  });
+
+  document.getElementById('identity-settings-form')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const nameInp = document.getElementById('cfg-assistant-name') as HTMLInputElement;
+    const welcomeInp = document.getElementById('cfg-assistant-welcome') as HTMLInputElement;
+    const fb = document.getElementById('identity-save-feedback')!;
+    const name = nameInp.value.trim();
+    if (!name) {
+      nameInp.focus();
+      return;
+    }
+    const welcomeTitle = welcomeInp.value.trim() || `嗨，我是 ${name}`;
+    fb.textContent = '保存中…';
+    const res = await apiFetch('/api/v1/settings/appearance', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, welcomeTitle }),
+    });
+    const out = (await res.json().catch(() => ({}))) as Partial<AssistantIdentity> & {
+      error?: string;
+    };
+    if (!res.ok) {
+      fb.textContent = out.error || `保存失败 · HTTP ${res.status}`;
+      return;
+    }
+    applyAssistantIdentity(out);
+    fb.textContent = '已保存';
+  });
+
+  document.getElementById('soul-presets-bar')?.addEventListener('click', (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-soul-preset]');
+    if (!btn?.dataset.soulPreset) return;
+    const presetMd = SOUL_PRESETS[btn.dataset.soulPreset];
+    if (!presetMd) return;
+    for (const chip of document.querySelectorAll<HTMLButtonElement>('[data-soul-preset]')) {
+      chip.classList.toggle('active', chip === btn);
+    }
+    const editor = document.getElementById('soul-md-editor') as HTMLTextAreaElement | null;
+    if (editor) {
+      editor.value = presetMd;
+      editor.focus();
+    }
+    const fb = document.getElementById('soul-save-feedback');
+    if (fb) fb.textContent = '已填入预设，点击保存生效';
+  });
+
+  document.getElementById('soul-settings-form')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const md = (document.getElementById('soul-md-editor') as HTMLTextAreaElement).value;
+    const fb = document.getElementById('soul-save-feedback')!;
+    fb.textContent = '保存中…';
+    const res = await apiFetch('/api/v1/context/soul', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ markdown: md }),
+    });
+    if (res.ok) {
+      const out = (await res.json().catch(() => ({}))) as { soulMd?: string };
+      if (typeof out.soulMd === 'string') {
+        (document.getElementById('soul-md-editor') as HTMLTextAreaElement).value = out.soulMd;
+      }
+      fb.textContent = '已保存';
+    } else {
+      fb.textContent = `保存失败 · HTTP ${res.status}`;
+    }
+  });
+
+  document.getElementById('btn-save-memory')?.addEventListener('click', async () => {
+    const md = (document.getElementById('memory-md-editor') as HTMLTextAreaElement).value;
+    const fb = document.getElementById('memory-save-feedback')!;
+    const res = await apiFetch('/api/v1/context/memory', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ markdown: md }),
+    });
+    if (res.ok) fb.textContent = '已保存';
+  });
+
+  document.getElementById('btn-hitl-allow')?.addEventListener('click', () => void submitHitlDecision('allow'));
+  document.getElementById('btn-hitl-allow-session')?.addEventListener('click', () => void submitHitlDecision('allow_session'));
+  document.getElementById('btn-hitl-deny')?.addEventListener('click', () => void submitHitlDecision('deny'));
+
+  document.addEventListener('keydown', (ev) => {
+    const dialog = document.getElementById('hitl-dialog') as HTMLDialogElement;
+    if (!dialog.open || !currentHitl) return;
+    const tag = (ev.target as HTMLElement)?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+    if (ev.key === 'a' || ev.key === 'A') { ev.preventDefault(); void submitHitlDecision('allow'); }
+    else if (ev.key === 's' || ev.key === 'S') { ev.preventDefault(); void submitHitlDecision('allow_session'); }
+    else if (ev.key === 'd' || ev.key === 'D') { ev.preventDefault(); void submitHitlDecision('deny'); }
+  });
+
+  window.addEventListener('pagehide', () => {
+    lastBackgroundedAt = Date.now();
+    if (sseReconnectTimer !== null) {
+      window.clearTimeout(sseReconnectTimer);
+      sseReconnectTimer = null;
+    }
+    if (globalEventSource) {
+      globalEventSource.close();
+      globalEventSource = null;
+    }
+  });
+
+  window.addEventListener('pageshow', (ev) => {
+    if (ev.persisted || !globalEventSource || globalEventSource.readyState === EventSource.CLOSED) {
+      ensureSseConnectedAndResync(true);
+    }
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      lastBackgroundedAt = Date.now();
+      return;
+    }
+    const awayMs = lastBackgroundedAt > 0 ? Date.now() - lastBackgroundedAt : 0;
+    ensureSseConnectedAndResync(awayMs > 3_000);
+  });
+
+  window.addEventListener('online', () => {
+    clearBannerError();
+    ensureSseConnectedAndResync(true);
+  });
+
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('./sw.js').catch(() => undefined);
+  }
+}
+
+void init();

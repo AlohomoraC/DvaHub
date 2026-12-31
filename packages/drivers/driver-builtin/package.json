@@ -1,0 +1,22 @@
+{
+  "name": "@dva/driver-builtin",
+  "version": "0.1.0",
+  "description": "Zero-CLI built-in direct-connect rescue & task execution AgentDriver (Doubao Ark / DeepSeek API + local network proxy self-healing)",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "clean": "tsc -b --clean"
+  },
+  "dependencies": {
+    "@dva/protocol": "0.1.0"
+  }
+}

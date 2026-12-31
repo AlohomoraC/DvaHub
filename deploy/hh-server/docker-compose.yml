@@ -1,0 +1,22 @@
+services:
+  dva-hub:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: dva-hub:latest
+    container_name: dva-hub
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:18800:18800"
+      - "172.17.0.1:18800:18800"
+    volumes:
+      - /srv/dva/data:/data
+    environment:
+      - NODE_ENV=production
+      - CODEX_HOME=/codex-home
+      - AGY_HOME=/agy-home
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
+      - DVA_ADMIN_TOKEN=${DVA_ADMIN_TOKEN:-}
+      - DVA_ALLOWED_EMAILS=${DVA_ALLOWED_EMAILS:-}
+      - DVA_ASSISTANT_NAME=${DVA_ASSISTANT_NAME:-D.va}
+      - DVA_WELCOME_TITLE=${DVA_WELCOME_TITLE:-}

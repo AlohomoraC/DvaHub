@@ -1,0 +1,39 @@
+{
+  "name": "dvahub",
+  "version": "0.1.0",
+  "private": true,
+  "description": "DvaHub — Distributed Virtual Agents Hub: Self-hosted cross-device personal super-assistant & multi-agent orchestrator",
+  "homepage": "https://github.com/AlohomoraC/DvaHub#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AlohomoraC/DvaHub.git"
+  },
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "workspaces": [
+    "packages/*",
+    "packages/drivers/*",
+    "integrations/dsh-cordis-plugin"
+  ],
+  "scripts": {
+    "build": "npm run build:packages && npm run build:web",
+    "build:packages": "tsc -b tsconfig.build.json",
+    "build:web": "npm --workspace @dva/web run build",
+    "typecheck": "tsc -b tsconfig.build.json && npm --workspace @dva/web run typecheck",
+    "test": "npm run build && node --test packages/*/dist/**/*.test.js packages/drivers/*/dist/**/*.test.js",
+    "bench:local": "npm run build && node --test packages/node/dist/bench.acceptance.test.js",
+    "bench:live": "node scripts/bench-live.mjs",
+    "bench": "npm run bench:local",
+    "hub": "node packages/hub/dist/cli.js",
+    "node-agent": "node packages/node/dist/cli.js",
+    "clean": "tsc -b --clean tsconfig.build.json"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "@types/ws": "^8.18.0",
+    "typescript": "^5.8.2"
+  }
+}

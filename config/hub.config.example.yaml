@@ -1,0 +1,50 @@
+# ~/.dva/hub.config.yaml (服务端配置模板)
+assistant:
+  name: "${DVA_ASSISTANT_NAME:-D.va}"
+  welcome_title: "${DVA_WELCOME_TITLE:-嗨，我是 D.va}"
+  avatar_url: "./dva2.jpg"
+
+server:
+  listen: "0.0.0.0:18800"
+  public_base_url: "https://hub.example.com"
+  base_path: ""
+  db_path: "~/.dva/dva.sqlite"
+  context_dir: "~/.dva/context"
+  admin_token: "${DVA_ADMIN_TOKEN}"
+
+models:
+  router:
+    provider: "openai-compatible"
+    base_url: "https://api.deepseek.com/v1"
+    api_key: "${DEEPSEEK_API_KEY}"
+    model: "deepseek-chat"
+    timeout_ms: 1800
+  planner:
+    provider: "openai-compatible"
+    base_url: "https://api.deepseek.com/v1"
+    api_key: "${DEEPSEEK_API_KEY}"
+    model: "deepseek-reasoner"
+    timeout_ms: 30000
+
+voice:
+  asr:
+    provider: "openai-whisper"     # 可选: doubao-streaming | openai-whisper | local-sensevoice | passthrough
+    api_key: "${OPENAI_API_KEY}"
+  tts:
+    provider: "edge-tts"           # 可选: doubao-tts | openai-tts | edge-tts | silent-wav
+    voice_id: "zh-CN-XiaoxiaoNeural"
+    speed: 1.08
+
+channels:
+  web_pwa:
+    enabled: true
+  feishu:
+    enabled: false
+    mode: "websocket"
+    app_id: "${FEISHU_APP_ID}"
+    app_secret: "${FEISHU_APP_SECRET}"
+    enable_native_voice_bubble: true
+  car:
+    enabled: true
+    max_tts_chars: 40
+    defer_high_risk_hitl: true

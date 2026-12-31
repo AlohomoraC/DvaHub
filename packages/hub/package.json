@@ -1,0 +1,27 @@
+{
+  "name": "@dva/hub",
+  "version": "0.1.0",
+  "description": "D.va central control plane (Multi-Channel Gateway, VoiceEngine, Dual-Tier Brain, DAG Orchestrator, HITL Bus, WSS Node Mux, SQLite)",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "dva-hub": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "clean": "tsc -b --clean"
+  },
+  "dependencies": {
+    "@dva/protocol": "0.1.0",
+    "ws": "^8.18.1",
+    "yaml": "^2.7.0"
+  }
+}

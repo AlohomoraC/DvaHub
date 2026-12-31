@@ -1,0 +1,8 @@
+# Caddyfile reverse-proxy snippet for mounting Hub under a `/dva` subpath (e.g. `https://hub.example.com/dva/`)
+redir /dva /dva/ 308
+handle_path /dva/* {
+	reverse_proxy host.docker.internal:18800 {
+		flush_interval -1
+		header_up X-Forwarded-Prefix /dva
+	}
+}

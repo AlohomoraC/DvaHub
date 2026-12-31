@@ -1,0 +1,620 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, it, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import WebSocket from 'ws';
+import { createDefaultHubConfig } from '@dva/protocol';
+import { DvaHubServer } from './server.js';
+import { ReplyModalityResolver } from './modality.js';
+
+describe('@dva/hub control plane', () => {
+  let hub: DvaHubServer;
+  let baseUrl: string;
+  let wsBaseUrl: string;
+  let tmpContextDir: string;
+
+  beforeEach(async () => {
+    tmpContextDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dva-ctx-'));
+    const cfg = createDefaultHubConfig();
+    cfg.server.listen = '127.0.0.1:0';
+    cfg.server.db_path = ':memory:';
+    cfg.server.context_dir = tmpContextDir;
+    cfg.server.admin_token = '';
+    cfg.models.router.provider = 'deepseek';
+    cfg.models.router.api_key = '';
+    cfg.models.planner.provider = 'deepseek';
+    cfg.models.planner.api_key = '';
+    cfg.voice.asr.provider = 'passthrough';
+    cfg.voice.tts.provider = 'silent-wav';
+    cfg.channels.feishu.enabled = false;
+
+    hub = new DvaHubServer({ config: cfg });
+    const { port } = await hub.start();
+    baseUrl = `http://127.0.0.1:${port}`;
+    wsBaseUrl = `ws://127.0.0.1:${port}`;
+  });
+
+  afterEach(async () => {
+    await hub.stop();
+    fs.rmSync(tmpContextDir, { recursive: true, force: true });
+  });
+
+  it(' enforces ReplyModalityResolver 3-priority matrix and 2-line text fallback', () => {
+    const resolver = new ReplyModalityResolver();
+
+    // Priority 1: Explicit override beats input modality
+    assert.equal(
+      resolver.resolve({
+        isAsyncCompletion: false,
+        inputModality: 'text',
+        explicitOverride: 'force_voice',
+      }).outputModality,
+      'speak',
+    );
+    assert.equal(
+      resolver.resolve({
+        isAsyncCompletion: false,
+        inputModality: 'audio',
+        explicitOverride: 'force_text',
+      }).outputModality,
+      'text_only',
+    );
+
+    // Priority 2: Modality mirroring
+    assert.equal(
+      resolver.resolve({
+        isAsyncCompletion: false,
+        inputModality: 'audio',
+        explicitOverride: 'auto',
+      }).outputModality,
+      'speak',
+    );
+    assert.equal(
+      resolver.resolve({
+        isAsyncCompletion: false,
+        inputModality: 'text',
+        explicitOverride: 'auto',
+      }).outputModality,
+      'text_only',
+    );
+
+    // Priority 3: Async completion anti-disturb default vs callback opt-in
+    assert.equal(
+      resolver.resolve({
+        isAsyncCompletion: true,
+        explicitOverride: 'auto',
+        requestedVoiceCallback: false,
+        handsFreeActive: false,
+      }).outputModality,
+      'text_only',
+    );
+    assert.equal(
+      resolver.resolve({
+        isAsyncCompletion: true,
+        explicitOverride: 'auto',
+        requestedVoiceCallback: true,
+      }).outputModality,
+      'speak',
+    );
+
+    const fallback = resolver.buildTwoLineFallback('核心服务排查', '空指针已修复，单测通过');
+    assert.equal(fallback.split('\n').length, 2);
+  });
+
+  it('issues 6-digit pairing codes and exchanges them once for a device token', async () => {
+    const codeRes = await fetch(`${baseUrl}/api/v1/pairing/code`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ machineHint: 'work-mac' }),
+    });
+    assert.equal(codeRes.status, 200);
+    const { code } = (await codeRes.json()) as { code: string };
+    assert.match(code, /^\d{6}$/);
+
+    const ex1 = await fetch(`${baseUrl}/api/v1/pairing/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        code,
+        machineId: 'work-mac',
+        displayName: '工作电脑',
+        voiceAliases: ['公司电脑'],
+      }),
+    });
+    assert.equal(ex1.status, 200);
+    const { token } = (await ex1.json()) as { token: string };
+    assert.ok(token.startsWith('dva_node_'));
+    assert.equal(hub.db.verifyMachineToken('work-mac', token), true);
+
+    // Reusing one-time pairing code must fail
+    const ex2 = await fetch(`${baseUrl}/api/v1/pairing/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code, machineId: 'work-mac', displayName: '工作电脑' }),
+    });
+    assert.equal(ex2.status, 401);
+  });
+
+  it('guarantees First-Responder optimistic lock across concurrent Web and Feishu approvals', async () => {
+    hub.db.registerMachineWithPresetToken({
+      machineId: 'm1',
+      displayName: 'Mac 1',
+      token: 'secret',
+    });
+    hub.db.upsertProject({
+      projectId: 'm1:svc',
+      machineId: 'm1',
+      name: 'Service',
+      rootCwd: '/tmp/svc',
+      voiceAliases: [],
+      defaultAgent: 'codex',
+      concurrencyPolicy: 'auto-worktree',
+    });
+    const task = hub.db.createTask({
+      projectId: 'm1:svc',
+      title: 'Deploy fix',
+      mode: 'direct',
+      sourceChannel: 'web',
+      status: 'running',
+    });
+    hub.db.upsertSession({
+      sessionRefId: 'sess_1',
+      taskId: task.taskId,
+      agentKind: 'codex',
+      nativeSessionId: 'th_1',
+      worktreeCwd: '/tmp/svc',
+      status: 'waiting_hitl',
+    });
+
+    const interaction = await hub.interactionBus.registerIncomingInteraction({
+      interactionId: 'hitl_race_1',
+      taskId: task.taskId,
+      sessionRefId: 'sess_1',
+      kind: 'command_approval',
+      riskLevel: 'high',
+      payload: { command: 'git push origin main', cwd: '/tmp/svc' },
+      timestamp: Date.now(),
+    });
+
+    const [r1, r2] = await Promise.all([
+      hub.interactionBus.resolve(interaction.interactionId, { action: 'allow' }, 'web'),
+      hub.interactionBus.resolve(interaction.interactionId, { action: 'deny' }, 'feishu'),
+    ]);
+
+    assert.equal(Number(r1.wonLock) + Number(r2.wonLock), 1);
+    const finalRec = hub.db.getInteraction(interaction.interactionId)!;
+    assert.equal(finalRec.status, 'resolved');
+  });
+
+  it('meets <2000ms CarPlay fast receipt SLA and supports /ws/voice streaming + barge-in', async () => {
+    hub.db.registerMachineWithPresetToken({
+      machineId: 'work-mac',
+      displayName: '工作电脑',
+      token: 'tok',
+      voiceAliases: ['公司电脑'],
+    });
+    hub.db.upsertProject({
+      projectId: 'work-mac:core',
+      machineId: 'work-mac',
+      name: '核心服务',
+      rootCwd: '/tmp/core',
+      voiceAliases: ['核心服务'],
+      defaultAgent: 'codex',
+      concurrencyPolicy: 'auto-worktree',
+    });
+
+    const t0 = Date.now();
+    const carRes = await fetch(`${baseUrl}/api/v1/car/utterance`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: '让公司电脑的扣代克斯排查核心服务超时告警' }),
+    });
+    const elapsed = Date.now() - t0;
+    assert.equal(carRes.status, 200);
+    assert.ok(elapsed < 2000, `Expected <2000ms CarPlay receipt, got ${elapsed}ms`);
+
+    const carBody = (await carRes.json()) as { taskId: string; spokenAck: string };
+    assert.ok(carBody.taskId);
+    assert.ok(carBody.spokenAck.length <= 42);
+
+    const briefRes = await fetch(`${baseUrl}/api/v1/car/briefing`);
+    const briefBody = (await briefRes.json()) as { spokenBrief: string; totalTasks: number };
+    assert.equal(briefBody.totalTasks, 1);
+    assert.match(briefBody.spokenBrief, /1项任务/);
+
+    // Test /ws/voice streaming TTS & Barge-in
+    const frames: Array<Record<string, unknown>> = [];
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(`${wsBaseUrl}/ws/voice`);
+      ws.on('error', reject);
+      ws.on('open', () => {
+        ws.send(JSON.stringify({ type: 'text.utterance', text: '播报目前任务进度' }));
+      });
+      ws.on('message', (data) => {
+        const msg = JSON.parse(data.toString('utf8')) as Record<string, unknown>;
+        frames.push(msg);
+        if (msg.type === 'voice.turn.done') {
+          ws.send(JSON.stringify({ type: 'voice.barge_in' }));
+        } else if (msg.type === 'voice.interrupted') {
+          ws.close();
+          resolve();
+        }
+      });
+    });
+
+    assert.ok(frames.some((f) => f.type === 'voice.reply.meta'));
+    assert.ok(frames.some((f) => f.type === 'voice.tts.chunk'));
+    assert.ok(frames.some((f) => f.type === 'voice.interrupted'));
+  });
+
+  it('supports /dva subpath, File-First MEMORY.md nickname routing, DeepSeek model slot config, and Named-Frame SSE Last-Event-ID replay', async () => {
+    hub.db.registerMachineWithPresetToken({
+      machineId: 'work-mac',
+      displayName: '工作电脑',
+      token: 'tok',
+    });
+    hub.db.upsertProject({
+      projectId: 'work-mac:core-service',
+      machineId: 'work-mac',
+      name: 'Core Service',
+      rootCwd: '/tmp/core',
+      voiceAliases: [],
+      defaultAgent: 'codex',
+      concurrencyPolicy: 'auto-worktree',
+    });
+
+    // 1. Capture natural-language memory rule via `/dva/api/v1/gateway/inbound` subpath!
+    const memRes = await fetch(`${baseUrl}/dva/api/v1/gateway/inbound`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel: 'web', inputModality: 'text', text: '记住：主站指 work-mac:core-service' }),
+    });
+    assert.equal(memRes.status, 200);
+    assert.match(hub.contextEngine.readStartupMemoryMd(), /主站指 work-mac:core-service/);
+
+    // FTS5 search
+    const searchRes = await fetch(`${baseUrl}/dva/api/v1/context/search?q=${encodeURIComponent('主站')}`);
+    const searchData = (await searchRes.json()) as { results: Array<{ docId: string }> };
+    assert.ok(searchData.results.some((r) => r.docId === 'MEMORY.md'));
+
+    // 2. Dispatch using the remembered nickname "主站" with explicit `ios` sourceChannel & `sourceDeviceId`
+    const dispatchRes = await fetch(`${baseUrl}/dva/api/v1/gateway/inbound`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        channel: 'ios',
+        sourceDeviceId: 'iphone-16-pro',
+        conversationId: 'conv_first',
+        inputModality: 'text',
+        text: '帮我排查主站接口延迟问题',
+      }),
+    });
+    const dispatchBody = (await dispatchRes.json()) as {
+      conversationId: string;
+      task: { taskId: string; projectId: string; sourceChannel: string; sourceDeviceId: string };
+    };
+    assert.equal(dispatchBody.conversationId, 'conv_first');
+    assert.equal(dispatchBody.task.projectId, 'work-mac:core-service');
+    assert.equal(dispatchBody.task.sourceChannel, 'ios');
+    assert.equal(dispatchBody.task.sourceDeviceId, 'iphone-16-pro');
+
+    // Dedicated Task Thread (`threadId = taskId`) is seeded with user prompt + dispatch reply
+    const taskThreadRes = await fetch(`${baseUrl}/dva/api/v1/threads/${dispatchBody.task.taskId}/messages`);
+    assert.equal(taskThreadRes.status, 200);
+    const taskThreadBody = (await taskThreadRes.json()) as { messages: Array<{ role: string }> };
+    assert.ok(taskThreadBody.messages.length >= 2);
+
+    // Starting a second New Conversation preserves the first conversation in `/api/v1/conversations`
+    const chatRes = await fetch(`${baseUrl}/dva/api/v1/gateway/inbound`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        channel: 'web',
+        sourceDeviceId: 'mac-web-01',
+        inputModality: 'text',
+        text: '你好',
+      }),
+    });
+    const chatBody = (await chatRes.json()) as {
+      conversationId: string;
+      intent: string;
+      task: unknown;
+    };
+    assert.equal(chatBody.intent, 'chat');
+    assert.equal(chatBody.task, null);
+    assert.ok(chatBody.conversationId.startsWith('conv_'));
+
+    const convsRes = await fetch(`${baseUrl}/dva/api/v1/conversations`);
+    const convsBody = (await convsRes.json()) as {
+      conversations: Array<{ conversationId: string; title: string }>;
+    };
+    assert.equal(convsBody.conversations.length, 3);
+    for (const c of convsBody.conversations) {
+      assert.ok(Array.from(c.title).length <= 8, `Expected <=8 char title, got '${c.title}'`);
+    }
+
+    const secondThreadRes = await fetch(`${baseUrl}/dva/api/v1/threads/${chatBody.conversationId}/messages`);
+    const secondThreadBody = (await secondThreadRes.json()) as { messages: Array<{ contentMd: string }> };
+    assert.ok(secondThreadBody.messages.some((m) => m.contentMd === '你好'));
+
+    // Client renaming persists across subsequent `upsertMachineOnline` reconnects
+    const renameRes = await fetch(`${baseUrl}/dva/api/v1/machines/work-mac`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ displayName: '我的主力开发本' }),
+    });
+    assert.equal(renameRes.status, 200);
+    const reconnected = hub.db.upsertMachineOnline({
+      machineId: 'work-mac',
+      displayName: 'old-default-hostname.local',
+      voiceAliases: [],
+      drivers: [],
+    });
+    assert.equal(reconnected.displayName, '我的主力开发本');
+
+    // One-line node onboarding script endpoint
+    const installScriptRes = await fetch(`${baseUrl}/dva/install-node.sh`);
+    assert.equal(installScriptRes.status, 200);
+    assert.match(await installScriptRes.text(), /dva-node/);
+
+    // 3. Verify DeepSeek reserved model settings & test endpoint
+    const testSlotRes = await fetch(`${baseUrl}/dva/api/v1/settings/models/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ slot: 'router' }),
+    });
+    const testReport = (await testSlotRes.json()) as { provider: string; detail: string };
+    assert.equal(testReport.provider, 'deepseek');
+    assert.match(testReport.detail, /预留/);
+
+    // 4. Verify Named-Frame SSE with Last-Event-ID replay
+    const sseController = new AbortController();
+    const sseRes = await fetch(`${baseUrl}/dva/api/v1/stream/events?lastEventId=1`, {
+      signal: sseController.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body!.getReader();
+    const firstChunk = new TextDecoder().decode((await reader.read()).value);
+    sseController.abort();
+    assert.match(firstChunk, /event: connected/);
+  });
+
+  it('supports multi-client (web / h5 / ios) capabilities and JSON / multipart / binary image attachment uploads', async () => {
+    const cfg = createDefaultHubConfig();
+    cfg.server.listen = '127.0.0.1:0';
+    cfg.server.db_path = ':memory:';
+    cfg.server.admin_token = 'test-secret-token';
+    cfg.server.context_dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dva-att-ctx-'));
+    cfg.models.router = {
+      provider: 'mock',
+      model: 'mock',
+      base_url: '',
+      api_key: '',
+    };
+
+    const hub = new DvaHubServer({ config: cfg });
+    const { port } = await hub.start();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const authHeaders = { Authorization: 'Bearer test-secret-token' };
+
+    try {
+      // 1. Capabilities discovery reports web / h5 / ios channels & attachments support
+      const healthRes = await fetch(`${baseUrl}/api/v1/health`);
+      assert.equal(healthRes.status, 200);
+      const healthBody = (await healthRes.json()) as {
+        capabilities: {
+          supportedChannels: string[];
+          attachments: { enabled: boolean; maxFiles: number; uploadModes: string[] };
+        };
+      };
+      assert.ok(healthBody.capabilities.supportedChannels.includes('web'));
+      assert.ok(healthBody.capabilities.supportedChannels.includes('h5'));
+      assert.ok(healthBody.capabilities.supportedChannels.includes('ios'));
+      assert.equal(healthBody.capabilities.attachments.enabled, true);
+      assert.ok(healthBody.capabilities.attachments.uploadModes.includes('binary'));
+
+      // 1x1 PNG sample bytes
+      const pngBytes = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=',
+        'base64',
+      );
+      const pngDataUrl = `data:image/png;base64,${pngBytes.toString('base64')}`;
+
+      // 2a. Web/H5 JSON dataUrl upload
+      const jsonUploadRes = await fetch(`${baseUrl}/api/v1/attachments`, {
+        method: 'POST',
+        headers: {
+          ...authHeaders,
+          'Content-Type': 'application/json',
+          'X-Dva-Client': 'h5',
+          'X-Dva-Device-Id': 'h5-iphone-1',
+        },
+        body: JSON.stringify({
+          dataUrl: pngDataUrl,
+          fileName: 'h5-screenshot.png',
+          width: 1,
+          height: 1,
+        }),
+      });
+      assert.equal(jsonUploadRes.status, 201);
+      const jsonUploadBody = (await jsonUploadRes.json()) as {
+        attachment: { attachmentId: string; url: string; mimeType: string; width: number; height: number };
+      };
+      assert.ok(jsonUploadBody.attachment.attachmentId.startsWith('att_'));
+      assert.equal(jsonUploadBody.attachment.mimeType, 'image/png');
+      assert.equal(jsonUploadBody.attachment.width, 1);
+
+      // 2b. H5 multipart/form-data upload
+      const form = new FormData();
+      form.append('file', new Blob([pngBytes], { type: 'image/png' }), 'mobile-photo.png');
+      form.append('channel', 'h5');
+      const multipartRes = await fetch(`${baseUrl}/api/v1/attachments`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: form,
+      });
+      assert.equal(multipartRes.status, 201);
+      const multipartBody = (await multipartRes.json()) as {
+        attachment: { attachmentId: string; fileName: string };
+      };
+      assert.equal(multipartBody.attachment.fileName, 'mobile-photo.png');
+
+      // 2c. Native iOS raw binary upload (`Content-Type: image/png`)
+      const binaryRes = await fetch(`${baseUrl}/api/v1/attachments`, {
+        method: 'POST',
+        headers: {
+          ...authHeaders,
+          'Content-Type': 'image/png',
+          'X-Dva-Client': 'ios',
+          'X-File-Name': encodeURIComponent('ios-capture.png'),
+          'X-Image-Width': '1',
+          'X-Image-Height': '1',
+        },
+        body: pngBytes,
+      });
+      assert.equal(binaryRes.status, 201);
+      const binaryBody = (await binaryRes.json()) as {
+        attachment: { attachmentId: string; url: string; fileName: string };
+      };
+      assert.equal(binaryBody.attachment.fileName, 'ios-capture.png');
+
+      // 3. Authenticated attachment fetch (401 without token, 200 with ?token= query for <img>)
+      const unauthImgRes = await fetch(`${baseUrl}${binaryBody.attachment.url}`);
+      assert.equal(unauthImgRes.status, 401);
+
+      const authImgRes = await fetch(
+        `${baseUrl}${binaryBody.attachment.url}?token=${encodeURIComponent('test-secret-token')}`,
+      );
+      assert.equal(authImgRes.status, 200);
+      assert.equal(authImgRes.headers.get('content-type'), 'image/png');
+      const fetchedBytes = Buffer.from(await authImgRes.arrayBuffer());
+      assert.deepEqual(fetchedBytes, pngBytes);
+
+      // 4. Image-only H5 inbound chat message persists attachments in thread history
+      const inboundRes = await fetch(`${baseUrl}/api/v1/gateway/inbound`, {
+        method: 'POST',
+        headers: {
+          ...authHeaders,
+          'Content-Type': 'application/json',
+          'X-Dva-Client': 'h5',
+          'X-Dva-Device-Id': 'h5-iphone-1',
+        },
+        body: JSON.stringify({
+          inputModality: 'text',
+          text: '',
+          attachmentIds: [
+            jsonUploadBody.attachment.attachmentId,
+            binaryBody.attachment.attachmentId,
+          ],
+        }),
+      });
+      assert.equal(inboundRes.status, 200);
+      const inboundBody = (await inboundRes.json()) as {
+        conversationId: string;
+        intent: string;
+        textReply: string;
+      };
+      assert.equal(inboundBody.intent, 'chat');
+      assert.ok(inboundBody.conversationId.startsWith('conv_'));
+
+      const msgsRes = await fetch(
+        `${baseUrl}/api/v1/threads/${encodeURIComponent(inboundBody.conversationId)}/messages`,
+        { headers: authHeaders },
+      );
+      assert.equal(msgsRes.status, 200);
+      const msgsBody = (await msgsRes.json()) as {
+        messages: Array<{
+          role: string;
+          sourceChannel: string;
+          meta: { attachments?: Array<{ attachmentId: string; url: string }> } | null;
+        }>;
+      };
+      const userMsg = msgsBody.messages.find((m) => m.role === 'user');
+      assert.ok(userMsg);
+      assert.equal(userMsg.sourceChannel, 'h5');
+      assert.equal(userMsg.meta?.attachments?.length, 2);
+      assert.equal(
+        userMsg.meta?.attachments?.[0]?.attachmentId,
+        jsonUploadBody.attachment.attachmentId,
+      );
+    } finally {
+      await hub.stop();
+    }
+  });
+
+  it('deduplicates retried gateway inbound requests sharing the same requestId', async () => {
+    const cfg = createDefaultHubConfig();
+    cfg.server.listen = '127.0.0.1:0';
+    cfg.server.db_path = ':memory:';
+    cfg.server.context_dir = tmpContextDir;
+    cfg.server.admin_token = 'test-secret-token';
+    cfg.models.router.provider = 'mock';
+    cfg.models.planner.provider = 'mock';
+    cfg.channels.feishu.enabled = false;
+
+    const testHub = new DvaHubServer({
+      config: cfg,
+      allowDevAutoRegister: true,
+    });
+    const { port } = await testHub.start();
+    const testBaseUrl = `http://127.0.0.1:${port}`;
+    const authHeaders = {
+      Authorization: 'Bearer test-secret-token',
+      'Content-Type': 'application/json',
+    };
+
+    try {
+      const reqId = 'req_idempotent_retry_01';
+      const convId = 'conv_idempotent_01';
+      const payload = JSON.stringify({
+        requestId: reqId,
+        channel: 'h5',
+        conversationId: convId,
+        inputModality: 'text',
+        text: '你好，测试弱网重试去重',
+      });
+
+      const [r1, r2] = await Promise.all([
+        fetch(`${testBaseUrl}/api/v1/gateway/inbound`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: payload,
+        }),
+        fetch(`${testBaseUrl}/api/v1/gateway/inbound`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: payload,
+        }),
+      ]);
+      assert.equal(r1.status, 200);
+      assert.equal(r2.status, 200);
+      const b1 = (await r1.json()) as { conversationId: string; requestId: string; textReply: string };
+      const b2 = (await r2.json()) as { conversationId: string; requestId: string; textReply: string };
+      assert.equal(b1.conversationId, convId);
+      assert.equal(b2.conversationId, convId);
+      assert.equal(b1.requestId, reqId);
+      assert.equal(b2.requestId, reqId);
+
+      // Sequential replay shortly after completion also reuses the cached reply without duplicating DB rows
+      const r3 = await fetch(`${testBaseUrl}/api/v1/gateway/inbound`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: payload,
+      });
+      assert.equal(r3.status, 200);
+
+      const msgsRes = await fetch(`${testBaseUrl}/api/v1/threads/${encodeURIComponent(convId)}/messages`, {
+        headers: { Authorization: 'Bearer test-secret-token' },
+      });
+      assert.equal(msgsRes.status, 200);
+      const msgsBody = (await msgsRes.json()) as { messages: Array<{ role: string }> };
+      const userMsgs = msgsBody.messages.filter((m) => m.role === 'user');
+      const assistantMsgs = msgsBody.messages.filter((m) => m.role === 'assistant');
+      assert.equal(userMsgs.length, 1);
+      assert.equal(assistantMsgs.length, 1);
+    } finally {
+      await testHub.stop();
+    }
+  });
+});

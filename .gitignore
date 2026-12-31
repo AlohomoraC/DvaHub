@@ -1,0 +1,33 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+build/
+*.tsbuildinfo
+
+# Local runtime state & databases
+.dva/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+*.sock
+*.pid
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.local.yaml
+docker-compose.override.yml
+
+# OS & Editor
+.DS_Store
+.idea/
+.vscode/
+
+# Logs
+logs/
+*.log

@@ -1,0 +1,23 @@
+{
+  "name": "@dva/driver-dsh",
+  "version": "0.1.0",
+  "description": "DeepSeek Harness (DSH) runtime.sock + wake_command AgentDriver for D.va",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "clean": "tsc -b --clean"
+  },
+  "dependencies": {
+    "@dva/driver-external-sock": "0.1.0",
+    "@dva/protocol": "0.1.0"
+  }
+}

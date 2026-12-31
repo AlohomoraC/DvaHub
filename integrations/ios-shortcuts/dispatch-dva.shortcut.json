@@ -1,0 +1,54 @@
+{
+  "name": "交代 Dva",
+  "siriPhrase": "交代 Dva",
+  "carPlayCompatible": true,
+  "variables": {
+    "DVA_HUB_URL": "https://dva.example.com"
+  },
+  "actions": [
+    {
+      "action": "is.workflow.actions.dictatetext",
+      "params": { "locale": "zh-CN", "stopListening": "AfterPause" },
+      "outputVar": "utterance_1"
+    },
+    {
+      "action": "is.workflow.actions.downloadurl",
+      "params": {
+        "url": "${DVA_HUB_URL}/api/v1/car/utterance",
+        "method": "POST",
+        "headers": { "Content-Type": "application/json" },
+        "jsonBody": { "text": "${utterance_1}" }
+      },
+      "outputVar": "resp_1"
+    },
+    {
+      "action": "is.workflow.actions.speaktext",
+      "params": { "text": "${resp_1.spokenAck}", "waitUntilFinished": true }
+    },
+    {
+      "action": "is.workflow.actions.conditional",
+      "condition": "${resp_1.needsFollowup} == true",
+      "then": [
+        {
+          "action": "is.workflow.actions.dictatetext",
+          "params": { "locale": "zh-CN", "stopListening": "AfterPause" },
+          "outputVar": "utterance_2"
+        },
+        {
+          "action": "is.workflow.actions.downloadurl",
+          "params": {
+            "url": "${DVA_HUB_URL}/api/v1/car/utterance",
+            "method": "POST",
+            "headers": { "Content-Type": "application/json" },
+            "jsonBody": { "text": "${utterance_2}" }
+          },
+          "outputVar": "resp_2"
+        },
+        {
+          "action": "is.workflow.actions.speaktext",
+          "params": { "text": "${resp_2.spokenAck}", "waitUntilFinished": true }
+        }
+      ]
+    }
+  ]
+}

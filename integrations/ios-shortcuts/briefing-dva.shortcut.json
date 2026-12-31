@@ -1,0 +1,25 @@
+{
+  "name": "Dva 播报进度",
+  "siriPhrase": "Dva 播报进度",
+  "carPlayCompatible": true,
+  "variables": {
+    "DVA_HUB_URL": "https://dva.example.com"
+  },
+  "actions": [
+    {
+      "action": "is.workflow.actions.downloadurl",
+      "params": {
+        "url": "${DVA_HUB_URL}/api/v1/car/briefing",
+        "method": "GET"
+      },
+      "outputVar": "brief_resp"
+    },
+    {
+      "action": "is.workflow.actions.speaktext",
+      "params": {
+        "text": "${brief_resp.spokenBrief}",
+        "waitUntilFinished": true
+      }
+    }
+  ]
+}

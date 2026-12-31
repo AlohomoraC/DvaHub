@@ -1,0 +1,48 @@
+# /srv/dva/data/hub.config.yaml (云服务器 Docker 生产部署配置模板)
+assistant:
+  name: "${DVA_ASSISTANT_NAME:-D.va}"
+  welcome_title: "${DVA_WELCOME_TITLE:-嗨，我是 D.va}"
+
+server:
+  listen: "0.0.0.0:18800"
+  public_base_url: "https://hub.example.com/dva"
+  base_path: "/dva"
+  db_path: "/data/dva.sqlite"
+  context_dir: "/data/context"
+  admin_token: "${DVA_ADMIN_TOKEN}"
+
+features:
+  voice_enabled: false
+  car_enabled: false
+
+models:
+  router:
+    provider: "codex"
+    base_url: "https://api.deepseek.com/v1"
+    api_key: "${DEEPSEEK_API_KEY}"
+    model: "codex-default"
+    codex_binary: "/usr/local/bin/codex"
+    codex_home: "/codex-home"
+    timeout_ms: 45000
+  planner:
+    provider: "codex"
+    base_url: "https://api.deepseek.com/v1"
+    api_key: "${DEEPSEEK_API_KEY}"
+    model: "codex-default"
+    codex_binary: "/usr/local/bin/codex"
+    codex_home: "/codex-home"
+    timeout_ms: 60000
+
+channels:
+  web_pwa:
+    enabled: true
+  feishu:
+    enabled: false
+    mode: "websocket"
+    app_id: ""
+    app_secret: ""
+    enable_native_voice_bubble: true
+  car:
+    enabled: false
+    max_tts_chars: 40
+    defer_high_risk_hitl: true
