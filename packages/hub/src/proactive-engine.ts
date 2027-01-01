@@ -89,6 +89,15 @@ function maskSecret(secret: string): string {
   return `${secret.slice(0, 4)}****${secret.slice(-4)}`;
 }
 
+function normalizeProactiveFromName(raw: unknown, assistantName: string): string {
+  const cleanAssistant = assistantName.trim() || 'D.va';
+  const val = String(raw ?? '').trim();
+  if (!val || val === 'D.va 主动助手' || val === `${cleanAssistant} 主动助手`) {
+    return cleanAssistant;
+  }
+  return val;
+}
+
 export function parseClockMinutes(hhmm: string, fallbackMinutes: number): number {
   const m = String(hhmm || '').trim().match(/^(\d{1,2}):(\d{2})$/);
   if (!m) return fallbackMinutes;
@@ -304,9 +313,10 @@ export class ProactiveNotificationEngine {
           secure: smtpSaved?.secure ?? port === 465,
           user: String(smtpSaved?.user ?? defaults.emailChannel.smtp.user).trim(),
           pass: String(smtpSaved?.pass ?? defaults.emailChannel.smtp.pass),
-          fromName: String(
-            smtpSaved?.fromName ?? defaults.emailChannel.smtp.fromName ?? `${this.deps.getAssistantName()} 主动助手`,
-          ).trim(),
+          fromName: normalizeProactiveFromName(
+            smtpSaved?.fromName ?? defaults.emailChannel.smtp.fromName,
+            this.deps.getAssistantName(),
+          ),
           fromEmail: String(
             smtpSaved?.fromEmail ?? smtpSaved?.user ?? defaults.emailChannel.smtp.fromEmail ?? '',
           ).trim(),
@@ -347,11 +357,10 @@ export class ProactiveNotificationEngine {
       secure: draftOverride?.smtp?.secure ?? dedicatedPort === 465,
       user: String(draftOverride?.smtp?.user ?? settings.emailChannel.smtp.user).trim(),
       pass: rawPass || settings.emailChannel.smtp.pass,
-      fromName: String(
-        draftOverride?.smtp?.fromName ??
-          settings.emailChannel.smtp.fromName ??
-          `${assistantName} 主动助手`,
-      ).trim(),
+      fromName: normalizeProactiveFromName(
+        draftOverride?.smtp?.fromName ?? settings.emailChannel.smtp.fromName,
+        assistantName,
+      ),
       fromEmail: String(
         draftOverride?.smtp?.fromEmail ??
           draftOverride?.smtp?.user ??
@@ -375,7 +384,7 @@ export class ProactiveNotificationEngine {
               ? [sec.smtp.user]
               : [];
 
-    const resolvedFromName = dedicated.fromName || `${assistantName} 主动助手`;
+    const resolvedFromName = normalizeProactiveFromName(dedicated.fromName, assistantName);
     const dedicatedReady = isSmtpConfigured(dedicated);
     const securityReady = isSmtpConfigured(sec.smtp);
 
@@ -421,7 +430,10 @@ export class ProactiveNotificationEngine {
           port: settings.emailChannel.smtp.port,
           secure: settings.emailChannel.smtp.secure,
           user: settings.emailChannel.smtp.user,
-          fromName: settings.emailChannel.smtp.fromName || `${this.deps.getAssistantName()} 主动助手`,
+          fromName: normalizeProactiveFromName(
+            settings.emailChannel.smtp.fromName,
+            this.deps.getAssistantName(),
+          ),
           fromEmail: settings.emailChannel.smtp.fromEmail || settings.emailChannel.smtp.user,
           hasPass: Boolean(settings.emailChannel.smtp.pass),
           maskedPass: maskSecret(settings.emailChannel.smtp.pass),
@@ -482,11 +494,10 @@ export class ProactiveNotificationEngine {
           : nextPort === 465,
       user: String(patch.emailChannel?.smtp?.user ?? current.emailChannel.smtp.user).trim(),
       pass: trimmedPass || current.emailChannel.smtp.pass,
-      fromName: String(
-        patch.emailChannel?.smtp?.fromName ??
-          current.emailChannel.smtp.fromName ??
-          `${this.deps.getAssistantName()} 主动助手`,
-      ).trim(),
+      fromName: normalizeProactiveFromName(
+        patch.emailChannel?.smtp?.fromName ?? current.emailChannel.smtp.fromName,
+        this.deps.getAssistantName(),
+      ),
       fromEmail: String(
         patch.emailChannel?.smtp?.fromEmail ??
           patch.emailChannel?.smtp?.user ??
@@ -1391,9 +1402,87 @@ export class ProactiveNotificationEngine {
           if (longTaskRule && Array.isArray(insp.nativeGoals)) {
             const stallMinutes = Math.max(1, Number(longTaskRule.config.stallMinutes ?? 15));
             const stallMs = stallMinutes * 60_000;
+            const nativeThreads = Array.isArray(insp.nativeThreads) ? insp.nativeThreads : [];
+            const threadById = new Map(nativeThreads.map((t) => [t.threadId, t]));
+            const hasCodexThreads = nativeThreads.some((t) => t.agentKind === 'codex');
+            const normalizeCwd = (cwd?: string | null): string =>
+              String(cwd ?? '')
+                .trim()
+                .replace(/\/+$/, '')
+                .toLowerCase();
+
+            // Track the newest active/running Codex session per project directory so old superseded
+            // goals (left with status='active' in Codex goals_*.sqlite) never trigger false P0 alerts.
+            const newestActiveByCwd = new Map<string, { threadId: string; updatedAtMs: number }>();
+            const recordActiveForCwd = (cwd: string | null | undefined, threadId: string, updatedAtMs: number) => {
+              const key = normalizeCwd(cwd);
+              if (!key) return;
+              const prev = newestActiveByCwd.get(key);
+              if (!prev || updatedAtMs > prev.updatedAtMs) {
+                newestActiveByCwd.set(key, { threadId, updatedAtMs });
+              }
+            };
+            for (const t of nativeThreads) {
+              if (t.agentKind === 'codex' && (t.isRunningNow || (t.status || '').toLowerCase() === 'inprogress')) {
+                recordActiveForCwd(t.cwd, t.threadId, (t.updatedAtSec || 0) * 1000);
+              }
+            }
+            for (const g of insp.nativeGoals) {
+              if (g.status !== 'active') continue;
+              const t = threadById.get(g.threadId);
+              const tStatus = (t?.status || '').toLowerCase();
+              const stopped = Boolean(
+                t && !t.isRunningNow && tStatus && tStatus !== 'inprogress' && tStatus !== 'unknown',
+              );
+              if (!stopped && t?.cwd) {
+                recordActiveForCwd(t.cwd, g.threadId, g.updatedAtMs);
+              }
+            }
+
+            const silenceSupersededGoalAlert = (goalKey: string) => {
+              const existingState = this.deps.db.getNotificationAlertState(goalKey);
+              if (existingState?.active) {
+                this.deps.db.upsertNotificationAlertState({
+                  dedupeKey: goalKey,
+                  ruleId: existingState.ruleId,
+                  scope: existingState.scope,
+                  priority: existingState.priority,
+                  active: false,
+                  lastNotifiedAt: existingState.lastNotifiedAt,
+                  lastNotificationId: existingState.lastNotificationId,
+                  suppressedCount: existingState.suppressedCount,
+                  lastSummary: '已结束或由同项目新会话接管',
+                  updatedAt: nowMs,
+                });
+              }
+            };
+
             for (const goal of insp.nativeGoals) {
               if (goal.status !== 'active') continue;
               const goalKey = `long_task:native_goal:${insp.machineId}:${goal.threadId}`;
+              const thread = threadById.get(goal.threadId);
+              const threadStatus = (thread?.status || '').toLowerCase();
+              const isThreadStopped = Boolean(
+                thread &&
+                  !thread.isRunningNow &&
+                  threadStatus &&
+                  threadStatus !== 'inprogress' &&
+                  threadStatus !== 'unknown',
+              );
+              const isMissingFromActiveCodexThreads = hasCodexThreads && !thread;
+              const cwdKey = normalizeCwd(thread?.cwd);
+              const newerInProject = cwdKey ? newestActiveByCwd.get(cwdKey) : undefined;
+              const isSupersededByNewerSession = Boolean(
+                newerInProject &&
+                  newerInProject.threadId !== goal.threadId &&
+                  newerInProject.updatedAtMs > goal.updatedAtMs,
+              );
+
+              if (isThreadStopped || isMissingFromActiveCodexThreads || isSupersededByNewerSession) {
+                silenceSupersededGoalAlert(goalKey);
+                continue;
+              }
+
               const prevSeen = this.lastNativeGoalUpdatedMs.get(goalKey);
               this.lastNativeGoalUpdatedMs.set(goalKey, goal.updatedAtMs);
 

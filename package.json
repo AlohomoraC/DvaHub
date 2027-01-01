@@ -1,6 +1,6 @@
 {
   "name": "dvahub",
-  "version": "0.0.8",
+  "version": "0.0.9",
   "private": true,
   "description": "DvaHub — Distributed Virtual Agents Hub: Self-hosted cross-device personal super-assistant & multi-agent orchestrator",
   "homepage": "https://github.com/AlohomoraC/DvaHub#readme",

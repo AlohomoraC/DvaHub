@@ -285,7 +285,7 @@ export function createDefaultProactiveSettings(): ProactiveNotificationSettings 
         secure: smtpPort === 465,
         user: process.env.DVA_SMTP_USER ?? '',
         pass: process.env.DVA_SMTP_PASS ?? '',
-        fromName: 'D.va 主动助手',
+        fromName: 'D.va',
         fromEmail: process.env.DVA_SMTP_FROM || process.env.DVA_SMTP_USER || '',
       },
     },

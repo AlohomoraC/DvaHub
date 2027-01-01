@@ -19,6 +19,7 @@ import {
 import {
   computeNextQuietHoursEndMs,
   isWithinQuietHours,
+  ProactiveNotificationEngine,
 } from './proactive-engine.js';
 
 interface SentMailRecord {
@@ -499,5 +500,164 @@ describe('D.va Proactive Perception & Notification System MVP', () => {
     } finally {
       await new Promise<void>((r) => srv.close(() => r()));
     }
+  });
+
+  it('uses clean D.va email fromName and skips interrupted or superseded Codex goals', async () => {
+    // 1. Default and legacy "D.va 主动助手" fromName both normalize cleanly to "D.va"
+    assert.equal(hub.proactive.getSettings().emailChannel.smtp.fromName, 'D.va');
+    hub.proactive.updateSettings({
+      emailChannel: {
+        smtp: { fromName: 'D.va 主动助手' },
+      },
+    });
+    assert.equal(hub.proactive.getSettings().emailChannel.smtp.fromName, 'D.va');
+    assert.equal(hub.proactive.resolveEffectiveSmtp().smtp.fromName, 'D.va');
+
+    // 2. Native goal evaluation ignores interrupted/superseded Wildward goal while catching genuinely stalled inProgress goal
+    const localMails: SentMailRecord[] = [];
+    const engine = new ProactiveNotificationEngine({
+      db: hub.db,
+      contextEngine: hub.contextEngine,
+      getAssistantName: () => 'D.va',
+      getPublicBaseUrl: () => 'https://www.crazyoung.com/dva',
+      getSecuritySmtp: () => ({ smtp: { host: '', port: 465, secure: true, user: '', pass: '' }, recipients: [] }),
+      getBrainRuntime: () => null,
+      isMachineOnline: () => true,
+      broadcast: () => undefined,
+      inspectOnlineMachines: async () => [
+        {
+          machineId: 'air-mac',
+          displayName: 'Air',
+          inspectedAt: fakeNowMs,
+          nativeGoals: [
+            {
+              threadId: 'ww-new-active',
+              status: 'active',
+              objective: 'Wildward 0.50.1 新委派主会话持续推进中',
+              tokensUsed: 1386350,
+              updatedAtMs: fakeNowMs - 60_000, // 1 min ago (healthy)
+            },
+            {
+              threadId: 'ww-old-interrupted',
+              status: 'active',
+              objective: '按照规划，推进 WW 版本迭代（旧会话已中断）',
+              tokensUsed: 992804,
+              updatedAtMs: fakeNowMs - 315 * 60_000, // 315 min ago
+            },
+            {
+              threadId: 'ww-old-superseded',
+              status: 'active',
+              objective: 'WW 旧会话（状态未知但同目录已被新会话接管）',
+              tokensUsed: 420000,
+              updatedAtMs: fakeNowMs - 90 * 60_000,
+            },
+            {
+              threadId: 'other-really-stalled',
+              status: 'active',
+              objective: '其他项目真正在跑但超过 30 分钟无更新的目标',
+              tokensUsed: 120000,
+              updatedAtMs: fakeNowMs - 35 * 60_000,
+            },
+          ],
+          nativeThreads: [
+            {
+              threadId: 'ww-new-active',
+              cwd: '/Users/young/Projects/game/wildward',
+              client: 'Codex IDE',
+              agentKind: 'codex',
+              status: 'inProgress',
+              projectName: 'wildward',
+              title: 'WW 新会话',
+              gitBranch: 'codex/local-region-preview',
+              isRunningNow: true,
+              updatedAtSec: Math.floor((fakeNowMs - 60_000) / 1000),
+            },
+            {
+              threadId: 'ww-old-interrupted',
+              cwd: '/Users/young/Projects/game/wildward',
+              client: 'DVA Codex',
+              agentKind: 'codex',
+              status: 'interrupted',
+              projectName: 'wildward',
+              title: 'WW 旧会话',
+              gitBranch: 'codex/local-region-preview',
+              isRunningNow: false,
+              updatedAtSec: Math.floor((fakeNowMs - 315 * 60_000) / 1000),
+            },
+            {
+              threadId: 'ww-old-superseded',
+              cwd: '/Users/young/Projects/game/wildward',
+              client: 'DVA Codex',
+              agentKind: 'codex',
+              status: 'unknown',
+              projectName: 'wildward',
+              title: 'WW 旧会话 2',
+              gitBranch: 'codex/local-region-preview',
+              isRunningNow: false,
+              updatedAtSec: Math.floor((fakeNowMs - 90 * 60_000) / 1000),
+            },
+            {
+              threadId: 'other-really-stalled',
+              cwd: '/Users/young/Projects/other-app',
+              client: 'Codex CLI',
+              agentKind: 'codex',
+              status: 'inProgress',
+              projectName: 'other-app',
+              title: 'Other App',
+              gitBranch: 'main',
+              isRunningNow: true,
+              updatedAtSec: Math.floor((fakeNowMs - 35 * 60_000) / 1000),
+            },
+          ],
+          nativeThreadCount: 4,
+          repos: [],
+        },
+      ],
+      sendMail: async (cfg, mail) => {
+        localMails.push({ cfg, mail });
+      },
+      now: () => fakeNowMs,
+    });
+
+    // Seed an active stale alert state for the interrupted WW goal to ensure it is silently deactivated
+    hub.db.upsertNotificationAlertState({
+      dedupeKey: 'long_task:native_goal:air-mac:ww-old-interrupted',
+      ruleId: 'personal_long_task',
+      scope: 'personal',
+      priority: 'P0',
+      active: true,
+      lastNotifiedAt: fakeNowMs - 60_000,
+      lastNotificationId: 'notif_old',
+      suppressedCount: 0,
+      lastSummary: 'old',
+    });
+
+    await engine.runEvaluationCycle();
+
+    const notifs = hub.db.listNotifications({ limit: 30 });
+    assert.equal(
+      notifs.some((n) => n.dedupeKey.includes('ww-old-interrupted')),
+      false,
+      'Interrupted Codex goal must not trigger stall P0 alert',
+    );
+    assert.equal(
+      notifs.some((n) => n.dedupeKey.includes('ww-old-superseded')),
+      false,
+      'Superseded Codex goal in same cwd must not trigger stall P0 alert',
+    );
+    assert.equal(
+      notifs.some((n) => n.dedupeKey === 'long_task:native_goal:air-mac:other-really-stalled'),
+      true,
+      'Genuinely stalled inProgress Codex goal must still trigger P0 alert',
+    );
+    assert.equal(
+      hub.db.getNotificationAlertState('long_task:native_goal:air-mac:ww-old-interrupted')?.active,
+      false,
+      'Stale active alert state for interrupted goal should be silently cleared',
+    );
+    // Only the real stalled goal should send mail, with clean "D.va" fromName
+    assert.equal(localMails.length, 1);
+    assert.equal(localMails[0]!.cfg.fromName, 'D.va');
+    assert.ok(localMails[0]!.mail.subject.includes('其他项目真正在跑'));
   });
 });
