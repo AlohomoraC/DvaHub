@@ -11,4 +11,6 @@ export * from './voice-engine.js';
 export * from './feishu-adapter.js';
 export * from './config-loader.js';
 export * from './smtp-mailer.js';
+export * from './notification-channels.js';
+export * from './proactive-engine.js';
 export * from './server.js';

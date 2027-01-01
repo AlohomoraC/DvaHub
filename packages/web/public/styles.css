@@ -4818,6 +4818,440 @@ dialog::backdrop {
   display: none;
 }
 
+/* ==========================================================================
+   Proactive Notification Bell, Viewport-Aware Popover & Settings Cards
+   ========================================================================== */
+
+.stage-header-notif {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.notif-bell-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 2rem;
+  block-size: 2rem;
+  border-radius: 0.55rem;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-main);
+  cursor: pointer;
+  anchor-name: --dva-notif-bell;
+  transition: background-color 0.14s, border-color 0.14s;
+}
+
+.notif-bell-btn:hover {
+  background: var(--bg-elevated);
+  border-color: var(--border-color);
+}
+
+.notif-bell-badge {
+  position: absolute;
+  inset-block-start: 2px;
+  inset-inline-end: 1px;
+  min-inline-size: 1rem;
+  block-size: 1rem;
+  padding-inline: 0.24rem;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-size: 0.64rem;
+  font-weight: 700;
+  line-height: 1rem;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+.notif-bell-badge.is-p0 {
+  background: var(--danger-color);
+  color: #ffffff;
+}
+
+@supports not selector(:popover-open) {
+  .notif-popover:not(.\:popover-open) {
+    display: none;
+  }
+}
+
+.notif-popover {
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border-color);
+  border-radius: 0.9rem;
+  background: var(--bg-card);
+  color: var(--text-main);
+  box-shadow: 0 18px 42px rgba(20, 20, 19, 0.16), 0 2px 8px rgba(20, 20, 19, 0.08);
+  inline-size: min(410px, calc(100dvw - 1.5rem));
+  max-inline-size: calc(100dvw - 1rem);
+  max-block-size: min(560px, calc(var(--vvh, 100dvh) - 4.8rem));
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.notif-popover:is(:popover-open, .\:popover-open) {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+}
+
+@supports (position-area: block-end) {
+  .notif-popover {
+    position-anchor: --dva-notif-bell;
+    inset: auto;
+    margin-block-start: 0.45rem;
+    position-area: block-end span-inline-start;
+    position-try-fallbacks: flip-inline, flip-block, flip-block flip-inline;
+  }
+}
+
+@supports not (position-area: block-end) {
+  .notif-popover {
+    position: fixed;
+    inset-block-start: calc(3.55rem + env(safe-area-inset-top, 0px));
+    inset-inline-end: 1rem;
+    inset-inline-start: auto;
+    inset-block-end: auto;
+  }
+}
+
+.notif-pop-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.78rem 0.95rem 0.55rem;
+  border-block-end: 1px solid var(--border-color);
+}
+
+.notif-pop-title-row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-inline-size: 0;
+}
+
+.notif-pop-title {
+  margin: 0;
+  font-size: 0.95rem;
+  font-weight: 600;
+}
+
+.notif-pop-scope-tag {
+  font-size: 0.7rem;
+  font-weight: 500;
+  color: var(--text-sub);
+  background: var(--bg-elevated);
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+}
+
+.notif-pop-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.notif-head-icon-btn {
+  inline-size: 1.75rem;
+  block-size: 1.75rem;
+}
+
+.notif-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.5rem 0.95rem;
+  border-block-end: 1px solid color-mix(in srgb, var(--border-color) 70%, transparent);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.notif-filter-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.notif-pop-list {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 0.65rem 0.8rem;
+  display: grid;
+  gap: 0.58rem;
+  align-content: start;
+}
+
+.notif-empty {
+  padding: 2rem 1rem;
+  text-align: center;
+  color: var(--text-sub);
+  font-size: 0.84rem;
+}
+
+.notif-card {
+  display: grid;
+  gap: 0.42rem;
+  padding: 0.72rem 0.82rem;
+  border-radius: 0.72rem;
+  border: 1px solid var(--border-color);
+  background: var(--bg-main);
+  transition: border-color 0.14s, background-color 0.14s;
+  min-inline-size: 0;
+}
+
+.notif-card.is-unread {
+  background: var(--bg-card);
+  border-color: color-mix(in srgb, var(--text-main) 18%, var(--border-color));
+}
+
+.notif-card.is-p0.is-unread {
+  border-color: color-mix(in srgb, var(--danger-color) 38%, var(--border-color));
+}
+
+.notif-card-head {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+  font-size: 0.72rem;
+  color: var(--text-sub);
+}
+
+.notif-prio-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.08rem 0.42rem;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+
+.notif-prio-pill.is-p0 {
+  background: color-mix(in srgb, var(--danger-color) 14%, var(--bg-card));
+  color: var(--danger-color);
+}
+
+.notif-prio-pill.is-p1 {
+  background: color-mix(in srgb, var(--warn-color) 15%, var(--bg-card));
+  color: var(--warn-color);
+}
+
+.notif-prio-pill.is-p2 {
+  background: var(--bg-elevated);
+  color: var(--text-sub);
+}
+
+.notif-prio-pill.is-recovery {
+  background: color-mix(in srgb, var(--ok-color) 14%, var(--bg-card));
+  color: var(--ok-color);
+}
+
+.notif-card-time {
+  margin-inline-start: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.notif-card-title {
+  font-size: 0.86rem;
+  font-weight: 600;
+  line-height: 1.38;
+  color: var(--text-main);
+  overflow-wrap: anywhere;
+}
+
+.notif-card-conclusion {
+  font-size: 0.81rem;
+  line-height: 1.5;
+  color: var(--text-sub);
+  overflow-wrap: anywhere;
+}
+
+.notif-status-kv {
+  display: grid;
+  gap: 0.18rem;
+  padding: 0.42rem 0.55rem;
+  border-radius: 0.5rem;
+  background: var(--bg-sidebar);
+  font-size: 0.75rem;
+}
+
+.notif-status-row {
+  display: flex;
+  gap: 0.45rem;
+  justify-content: space-between;
+  min-inline-size: 0;
+}
+
+.notif-status-row span:first-child {
+  color: var(--text-sub);
+  flex-shrink: 0;
+}
+
+.notif-status-row span:last-child {
+  color: var(--text-main);
+  font-weight: 500;
+  text-align: end;
+  overflow-wrap: anywhere;
+}
+
+.notif-card-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-block-start: 0.12rem;
+}
+
+.notif-feedback-btn {
+  border: 1px solid var(--border-color);
+  background: transparent;
+  color: var(--text-sub);
+  font-size: 0.72rem;
+  padding: 0.18rem 0.5rem;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background-color 0.14s, color 0.14s, border-color 0.14s;
+}
+
+.notif-feedback-btn:hover {
+  background: var(--bg-elevated);
+  color: var(--text-main);
+}
+
+.notif-feedback-btn.is-active {
+  background: var(--bg-elevated);
+  color: var(--text-main);
+  border-color: color-mix(in srgb, var(--text-main) 25%, var(--border-color));
+  font-weight: 600;
+}
+
+.notif-pop-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.52rem 0.9rem;
+  border-block-start: 1px solid var(--border-color);
+  background: var(--bg-sidebar);
+  font-size: 0.76rem;
+}
+
+/* Settings: Proactive Notifications cards */
+.notif-settings-card {
+  padding: 0.9rem 1rem;
+  border-radius: 0.75rem;
+  border: 1px solid var(--border-color);
+  background: var(--bg-card);
+}
+
+.notif-rule-card {
+  padding: 0.72rem 0.85rem;
+  border-radius: 0.65rem;
+  border: 1px solid var(--border-color);
+  background: var(--bg-main);
+  display: grid;
+  gap: 0.45rem;
+  min-inline-size: 0;
+}
+
+.notif-rule-card.is-reserved {
+  opacity: 0.64;
+}
+
+.notif-rule-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.notif-rule-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-inline-size: 0;
+  flex-wrap: wrap;
+}
+
+.notif-rule-desc {
+  margin: 0;
+  font-size: 0.79rem;
+  color: var(--text-sub);
+  line-height: 1.45;
+}
+
+.notif-rule-params {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.5rem;
+  padding-block-start: 0.25rem;
+}
+
+.notif-rule-params label {
+  display: grid;
+  gap: 0.22rem;
+  font-size: 0.76rem;
+  color: var(--text-sub);
+}
+
+.notif-rule-params input {
+  inline-size: 100%;
+  min-inline-size: 0;
+  padding: 0.36rem 0.55rem;
+  border-radius: 0.48rem;
+  border: 1px solid var(--border-color);
+  background: var(--bg-card);
+  color: var(--text-main);
+  font-size: 0.8rem;
+}
+
+.field-grid label.check-item,
+.notif-rule-params label.check-item {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 0.5rem;
+  color: var(--text-main);
+  font-size: 0.84rem;
+}
+
+.field-grid label.check-item input[type="checkbox"],
+.notif-rule-params label.check-item input[type="checkbox"] {
+  inline-size: auto;
+  flex-shrink: 0;
+  margin: 0;
+}
+
+.notif-master-toggle {
+  margin: 0;
+  font-size: 0.84rem;
+}
+
+@media (max-width: 820px) {
+  .notif-popover {
+    position: fixed;
+    position-area: none;
+    inset-block-start: calc(3.35rem + env(safe-area-inset-top, 0px));
+    inset-inline: 0.6rem;
+    inset-block-end: auto;
+    margin: 0;
+    inline-size: auto;
+    max-inline-size: none;
+    max-block-size: calc(var(--vvh, 100dvh) - 4.4rem - env(safe-area-inset-top, 0px));
+  }
+  .notif-rule-params {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+
 .code-textarea.auto-fit-textarea {
   field-sizing: content;
   inline-size: 100%;

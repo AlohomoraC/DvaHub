@@ -20,6 +20,11 @@ import type {
   TaskRecord,
   ThreadMessageRecord,
 } from './entities.js';
+import type {
+  LocalServiceProbeConfig,
+  LocalServiceProbeResult,
+  NotificationRecord,
+} from './notifications.js';
 
 export type JsonRpcId = string | number;
 
@@ -391,6 +396,7 @@ export interface NodeInspectParams {
   includeAllSessions?: boolean;
   query?: string;
   projectNames?: string[];
+  serviceProbes?: LocalServiceProbeConfig[];
 }
 
 export interface NodeInspectResult {
@@ -402,6 +408,7 @@ export interface NodeInspectResult {
   nativeGoals: LocalNativeAgentGoalSnapshot[];
   nativeThreads: LocalNativeAgentThreadSnapshot[];
   repos: LocalProjectRepoProgressSnapshot[];
+  serviceProbes?: LocalServiceProbeResult[];
 }
 
 export interface NodeBenchParams {
@@ -515,4 +522,18 @@ export type HubBroadcastEvent =
       outputModality: 'speak' | 'text_only';
       fallbackText: string;
       voiceBrief: string | null;
+    }
+  | {
+      type: 'notification.created';
+      notification: NotificationRecord;
+      unreadCount: number;
+    }
+  | {
+      type: 'notification.updated';
+      notification: NotificationRecord;
+      unreadCount: number;
+    }
+  | {
+      type: 'notifications.read_all';
+      unreadCount: number;
     };

@@ -71,7 +71,7 @@ import { ProjectCoordinator, type AcquiredWorkspace } from './project-coordinato
 import { LocalHandoffBridge } from './handoff-bridge.js';
 import { MilestoneNormalizer } from './milestone-normalizer.js';
 import { LocalPolicyEngine } from './policy-engine.js';
-import { inspectLocalClientState } from './local-inspector.js';
+import { inspectLocalClientStateWithProbes } from './local-inspector.js';
 
 interface CollaborativeDrivers {
   manager: AgentDriver;
@@ -762,7 +762,10 @@ export class DvaNodeDaemon {
       case 'brain.infer':
         return this.handleBrainInfer(params as BrainInferParams);
       case 'node.inspect':
-        return inspectLocalClientState(this.options.config, (params ?? {}) as NodeInspectParams);
+        return inspectLocalClientStateWithProbes(
+          this.options.config,
+          (params ?? {}) as NodeInspectParams,
+        );
       case 'node.bench':
         return this.handleNodeBench((params ?? {}) as NodeBenchParams);
       case 'node.set_compliance':

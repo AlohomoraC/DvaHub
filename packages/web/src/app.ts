@@ -239,6 +239,8 @@ interface AppState {
   tasks: TaskRecord[];
   conversations: ConversationRecord[];
   pendingInteractions: InteractionRecord[];
+  unreadNotificationCount?: number;
+  p0UnreadNotificationCount?: number;
   brainRuntime?: BrainRuntimeSnapshot;
   brainProviders?: BrainProviderChoice[];
   brainSummary?: {
@@ -247,6 +249,89 @@ interface AppState {
     routerHasKey: boolean;
   };
 }
+
+interface NotificationStatusItem {
+  label: string;
+  value: string;
+}
+
+interface NotificationItem {
+  notificationId: string;
+  ruleId: string;
+  scope: 'personal' | 'work';
+  source: string;
+  priority: 'P0' | 'P1' | 'P2';
+  eventType: 'alert' | 'recovery' | 'progress' | 'digest' | 'test';
+  dedupeKey: string;
+  title: string;
+  conclusion: string;
+  bodyMd: string;
+  statusItems: NotificationStatusItem[];
+  actionUrl: string | null;
+  actionLabel: string | null;
+  targetThreadId: string | null;
+  targetTaskId: string | null;
+  targetInteractionId: string | null;
+  deliveredChannels: string[];
+  deliveryState: string;
+  deferredUntil: number | null;
+  status: 'unread' | 'read' | 'archived';
+  feedback: 'mute_similar' | 'raise_priority' | null;
+  mergedCount: number;
+  createdAt: number;
+  updatedAt: number;
+  readAt: number | null;
+}
+
+interface WatchRuleItem {
+  id: string;
+  name: string;
+  description: string;
+  scope: 'personal' | 'work';
+  source: 'long_task' | 'live_service' | 'node_health' | 'daily_digest' | 'custom';
+  enabled: boolean;
+  defaultPriority: 'P0' | 'P1' | 'P2';
+  channels: string[];
+  schedule: { intervalSec?: number; cronTime?: string; timezone?: string };
+  cooldownSec: number;
+  config: Record<string, unknown>;
+}
+
+interface ProactiveNotificationSettingsData {
+  enabled: boolean;
+  activeScopes: Array<'personal' | 'work'>;
+  quietHours: { enabled: boolean; start: string; end: string; timezone: string };
+  dailyDigest: { enabled: boolean; time: string };
+  emailChannel: {
+    enabled: boolean;
+    useSecuritySmtp: boolean;
+    recipients: string[];
+    smtp: {
+      host: string;
+      port: number;
+      secure: boolean;
+      user: string;
+      fromName?: string;
+      fromEmail?: string;
+      hasPass: boolean;
+      maskedPass: string;
+    };
+    securitySmtpAvailable?: boolean;
+    effectiveSmtpReady?: boolean;
+    effectiveSmtpSource?: string;
+    effectiveRecipients?: string[];
+  };
+  rules: WatchRuleItem[];
+  mutedDedupePrefixes: string[];
+  elevatedDedupePrefixes: string[];
+}
+
+let notificationsCache: NotificationItem[] = [];
+let unreadNotificationCount = 0;
+let p0UnreadNotificationCount = 0;
+let activeNotifFilter: 'all' | 'unread' | 'P0' | 'P1' = 'all';
+let notifSettingsCache: ProactiveNotificationSettingsData | null = null;
+let notifSmtpPassEdited = false;
 
 let modelProvidersCache: BrainProviderChoice[] = [];
 let selectedDraftProvider = 'codex';
@@ -5435,11 +5520,20 @@ async function loadSettingsData(): Promise<void> {
     renderSettingsEvolutionEntry(ctx.memorySummary ?? savedMemorySummary);
   });
 
-  const [mdlRes, appRes, secRes] = await Promise.all([
+  const [mdlRes, appRes, secRes, notifRes] = await Promise.all([
     apiFetch('/api/v1/settings/models'),
     apiFetch('/api/v1/settings/appearance'),
     apiFetch('/api/v1/security/overview'),
+    apiFetch('/api/v1/notifications/settings'),
   ]);
+
+  if (notifRes.ok) {
+    const notifData = (await notifRes.json()) as { settings?: ProactiveNotificationSettingsData };
+    if (notifData.settings) {
+      notifSettingsCache = notifData.settings;
+      renderNotificationsSettingsView();
+    }
+  }
 
   if (appRes.ok) {
     const appCfg = (await appRes.json()) as Partial<AssistantIdentity>;
@@ -6010,6 +6104,61 @@ function connectNamedSse(): void {
     }
   });
 
+  es.addEventListener('notification.created', (ev) => {
+    try {
+      const { notification, unreadCount } = JSON.parse(String((ev as MessageEvent).data)) as {
+        notification: NotificationItem;
+        unreadCount: number;
+      };
+      const idx = notificationsCache.findIndex(
+        (n) => n.notificationId === notification.notificationId,
+      );
+      if (idx !== -1) notificationsCache[idx] = notification;
+      else notificationsCache.unshift(notification);
+      if (notificationsCache.length > 100) notificationsCache.length = 100;
+      unreadNotificationCount = typeof unreadCount === 'number' ? unreadCount : unreadNotificationCount + 1;
+      if (notification.priority === 'P0' && notification.status === 'unread') {
+        p0UnreadNotificationCount = Math.max(1, p0UnreadNotificationCount + 1);
+      }
+      renderNotificationBellBadge();
+      if (isNotificationsPopoverOpen()) renderNotificationsList();
+    } catch {
+      // ignore
+    }
+  });
+
+  es.addEventListener('notification.updated', (ev) => {
+    try {
+      const { notification, unreadCount } = JSON.parse(String((ev as MessageEvent).data)) as {
+        notification: NotificationItem;
+        unreadCount: number;
+      };
+      const idx = notificationsCache.findIndex(
+        (n) => n.notificationId === notification.notificationId,
+      );
+      if (idx !== -1) notificationsCache[idx] = notification;
+      else notificationsCache.unshift(notification);
+      unreadNotificationCount = typeof unreadCount === 'number' ? unreadCount : unreadNotificationCount;
+      recomputeP0UnreadCount();
+      renderNotificationBellBadge();
+      if (isNotificationsPopoverOpen()) renderNotificationsList();
+    } catch {
+      // ignore
+    }
+  });
+
+  es.addEventListener('notifications.read_all', () => {
+    notificationsCache = notificationsCache.map((n) => ({
+      ...n,
+      status: 'read',
+      readAt: n.readAt ?? Date.now(),
+    }));
+    unreadNotificationCount = 0;
+    p0UnreadNotificationCount = 0;
+    renderNotificationBellBadge();
+    if (isNotificationsPopoverOpen()) renderNotificationsList();
+  });
+
   es.addEventListener('config.updated', () => {
     void apiFetch('/api/v1/state').then(async (r) => {
       if (!r.ok) return;
@@ -6060,6 +6209,13 @@ async function refreshAll(): Promise<void> {
   state.tasks = data.tasks;
   state.conversations = data.conversations || [];
   state.pendingInteractions = data.pendingInteractions;
+  if (typeof data.unreadNotificationCount === 'number') {
+    unreadNotificationCount = data.unreadNotificationCount;
+  }
+  if (typeof data.p0UnreadNotificationCount === 'number') {
+    p0UnreadNotificationCount = data.p0UnreadNotificationCount;
+  }
+  renderNotificationBellBadge();
   state.brainSummary = data.brainSummary;
   state.brainRuntime = data.brainRuntime;
   if (data.brainProviders) {
@@ -6340,15 +6496,401 @@ function renderSecurityMonitorView(): void {
   }
 }
 
+function recomputeP0UnreadCount(): void {
+  p0UnreadNotificationCount = notificationsCache.filter(
+    (n) => n.status === 'unread' && n.priority === 'P0',
+  ).length;
+}
+
+function renderNotificationBellBadge(): void {
+  const badge = document.getElementById('notif-bell-badge');
+  if (!badge) return;
+  if (unreadNotificationCount <= 0) {
+    badge.hidden = true;
+    badge.classList.remove('is-p0');
+    return;
+  }
+  badge.hidden = false;
+  badge.textContent = unreadNotificationCount > 99 ? '99+' : String(unreadNotificationCount);
+  badge.classList.toggle('is-p0', p0UnreadNotificationCount > 0);
+}
+
+function isNotificationsPopoverOpen(): boolean {
+  const pop = document.getElementById('notifications-popover');
+  if (!pop) return false;
+  try {
+    if (pop.matches(':popover-open')) return true;
+  } catch {
+    // fallback for browsers without :popover-open
+  }
+  return pop.classList.contains(':popover-open');
+}
+
+function closeNotificationsPopover(): void {
+  const pop = document.getElementById('notifications-popover') as (HTMLElement & { hidePopover?: () => void }) | null;
+  if (!pop) return;
+  if (typeof pop.hidePopover === 'function') {
+    try {
+      if (isNotificationsPopoverOpen()) pop.hidePopover();
+    } catch {
+      // ignore
+    }
+  }
+  pop.classList.remove(':popover-open');
+}
+
+function openNotificationsPopover(): void {
+  const pop = document.getElementById('notifications-popover') as (HTMLElement & { showPopover?: () => void }) | null;
+  if (!pop) return;
+  renderNotificationsList();
+  if (typeof pop.showPopover === 'function') {
+    try {
+      if (!isNotificationsPopoverOpen()) pop.showPopover();
+    } catch {
+      pop.classList.add(':popover-open');
+    }
+  } else {
+    pop.classList.add(':popover-open');
+  }
+  void loadNotifications();
+}
+
+async function loadNotifications(): Promise<void> {
+  const res = await apiFetch('/api/v1/notifications?limit=60');
+  if (!res.ok) return;
+  const data = (await res.json()) as {
+    notifications?: NotificationItem[];
+    unreadCount?: number;
+    p0UnreadCount?: number;
+  };
+  if (Array.isArray(data.notifications)) {
+    notificationsCache = data.notifications;
+  }
+  if (typeof data.unreadCount === 'number') unreadNotificationCount = data.unreadCount;
+  if (typeof data.p0UnreadCount === 'number') p0UnreadNotificationCount = data.p0UnreadCount;
+  renderNotificationBellBadge();
+  renderNotificationsList();
+}
+
+function formatNotifSourceLabel(source: string): string {
+  switch (source) {
+    case 'long_task':
+      return '研发任务';
+    case 'live_service':
+      return '实盘巡检';
+    case 'node_health':
+      return '设备健康';
+    case 'daily_digest':
+      return '每日简报';
+    default:
+      return '系统';
+  }
+}
+
+function renderNotificationsList(): void {
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('#notif-filter-bar [data-notif-filter]')) {
+    btn.classList.toggle('active', btn.dataset.notifFilter === activeNotifFilter);
+  }
+
+  const listEl = document.getElementById('notifications-list');
+  if (!listEl) return;
+
+  const filtered = notificationsCache.filter((n) => {
+    if (activeNotifFilter === 'unread') return n.status === 'unread';
+    if (activeNotifFilter === 'P0') return n.priority === 'P0';
+    if (activeNotifFilter === 'P1') return n.priority === 'P1';
+    return true;
+  });
+
+  if (filtered.length === 0) {
+    listEl.innerHTML = `<div class="notif-empty">${
+      activeNotifFilter === 'unread' ? '当前没有未读通知' : '暂无主动通知记录'
+    }</div>`;
+    return;
+  }
+
+  listEl.innerHTML = filtered
+    .slice(0, 50)
+    .map((n) => {
+      const isRecovery = n.eventType === 'recovery';
+      const prioClass = isRecovery
+        ? 'is-recovery'
+        : n.priority === 'P0'
+          ? 'is-p0'
+          : n.priority === 'P1'
+            ? 'is-p1'
+            : 'is-p2';
+      const prioLabel =
+        n.eventType === 'digest'
+          ? '每日简报'
+          : isRecovery
+            ? '已恢复'
+            : n.priority === 'P0'
+              ? 'P0 告警'
+              : n.priority === 'P1'
+                ? 'P1 进展'
+                : 'P2 巡检';
+      const mergedTag = n.mergedCount > 1 ? `<span>×${n.mergedCount}</span>` : '';
+      const deferredTag =
+        n.deliveryState === 'deferred_quiet' ? `<span>免打扰顺延</span>` : '';
+      const kvHtml =
+        n.statusItems && n.statusItems.length > 0
+          ? `<div class="notif-status-kv">${n.statusItems
+              .slice(0, 4)
+              .map(
+                (item) =>
+                  `<div class="notif-status-row"><span>${escapeHtml(item.label)}</span><span>${escapeHtml(item.value)}</span></div>`,
+              )
+              .join('')}</div>`
+          : '';
+      const hasAction = Boolean(
+        n.targetInteractionId || n.targetThreadId || n.targetTaskId || n.actionUrl,
+      );
+      const actionLabel = n.actionLabel?.trim() || '打开处理';
+
+      return `<article class="notif-card${n.status === 'unread' ? ' is-unread' : ''}${n.priority === 'P0' ? ' is-p0' : ''}" data-notif-id="${escapeHtml(n.notificationId)}">
+        <div class="notif-card-head">
+          ${n.status === 'unread' ? `<span class="status-dot ${n.priority === 'P0' ? 'failed' : 'running'}"></span>` : ''}
+          <span class="notif-prio-pill ${prioClass}">${escapeHtml(prioLabel)}</span>
+          ${n.eventType === 'digest' ? '' : `<span>${escapeHtml(formatNotifSourceLabel(n.source))}</span>`}
+          ${mergedTag}
+          ${deferredTag}
+          <span class="notif-card-time">${escapeHtml(formatShortTime(n.updatedAt || n.createdAt))}</span>
+        </div>
+        <div class="notif-card-title">${escapeHtml(n.title)}</div>
+        <div class="notif-card-conclusion">${escapeHtml(n.conclusion)}</div>
+        ${kvHtml}
+        <div class="notif-card-actions">
+          ${
+            hasAction
+              ? `<button type="button" class="toolbar-btn primary-tint btn-xs" data-notif-open="${escapeHtml(n.notificationId)}">${escapeHtml(actionLabel)}</button>`
+              : ''
+          }
+          ${
+            n.status === 'unread'
+              ? `<button type="button" class="toolbar-btn btn-xs" data-notif-read="${escapeHtml(n.notificationId)}">已读</button>`
+              : ''
+          }
+          <button type="button" class="notif-feedback-btn${n.feedback === 'mute_similar' ? ' is-active' : ''}" data-notif-fb="mute_similar" data-notif-fb-id="${escapeHtml(n.notificationId)}">${
+            n.feedback === 'mute_similar' ? '已静音此类' : '不再提醒此类'
+          }</button>
+          <button type="button" class="notif-feedback-btn${n.feedback === 'raise_priority' ? ' is-active' : ''}" data-notif-fb="raise_priority" data-notif-fb-id="${escapeHtml(n.notificationId)}">${
+            n.feedback === 'raise_priority' ? '已提高关注' : '提高关注度'
+          }</button>
+        </div>
+      </article>`;
+    })
+    .join('');
+}
+
+function renderNotificationsSettingsView(): void {
+  const cfg = notifSettingsCache;
+  if (!cfg) return;
+
+  const masterEl = document.getElementById('notif-master-enabled') as HTMLInputElement | null;
+  if (masterEl) masterEl.checked = cfg.enabled;
+  const quietEnabledEl = document.getElementById('notif-quiet-enabled') as HTMLInputElement | null;
+  if (quietEnabledEl) quietEnabledEl.checked = cfg.quietHours.enabled;
+  const quietStartEl = document.getElementById('notif-quiet-start') as HTMLInputElement | null;
+  if (quietStartEl) quietStartEl.value = cfg.quietHours.start || '23:00';
+  const quietEndEl = document.getElementById('notif-quiet-end') as HTMLInputElement | null;
+  if (quietEndEl) quietEndEl.value = cfg.quietHours.end || '08:00';
+  const digestEnabledEl = document.getElementById('notif-digest-enabled') as HTMLInputElement | null;
+  if (digestEnabledEl) digestEnabledEl.checked = cfg.dailyDigest.enabled;
+  const digestTimeEl = document.getElementById('notif-digest-time') as HTMLInputElement | null;
+  if (digestTimeEl) digestTimeEl.value = cfg.dailyDigest.time || '22:00';
+
+  const emailEnabledEl = document.getElementById('notif-email-enabled') as HTMLInputElement | null;
+  if (emailEnabledEl) emailEnabledEl.checked = cfg.emailChannel.enabled;
+  const useSecEl = document.getElementById('notif-email-use-sec-smtp') as HTMLInputElement | null;
+  if (useSecEl) useSecEl.checked = cfg.emailChannel.useSecuritySmtp;
+  const rcptEl = document.getElementById('notif-email-recipients') as HTMLInputElement | null;
+  if (rcptEl) rcptEl.value = (cfg.emailChannel.recipients || []).join(', ');
+  const hostEl = document.getElementById('notif-smtp-host') as HTMLInputElement | null;
+  if (hostEl) hostEl.value = cfg.emailChannel.smtp.host || '';
+  const portEl = document.getElementById('notif-smtp-port') as HTMLInputElement | null;
+  if (portEl) portEl.value = String(cfg.emailChannel.smtp.port || 465);
+  const userEl = document.getElementById('notif-smtp-user') as HTMLInputElement | null;
+  if (userEl) userEl.value = cfg.emailChannel.smtp.user || '';
+  const secureEl = document.getElementById('notif-smtp-secure') as HTMLInputElement | null;
+  if (secureEl) secureEl.checked = Boolean(cfg.emailChannel.smtp.secure);
+  const passEl = document.getElementById('notif-smtp-pass') as HTMLInputElement | null;
+  if (passEl) {
+    passEl.value = '';
+    notifSmtpPassEdited = false;
+  }
+  const passHint = document.getElementById('notif-smtp-pass-hint');
+  if (passHint) {
+    passHint.textContent = cfg.emailChannel.smtp.hasPass
+      ? `已存 ${cfg.emailChannel.smtp.maskedPass}`
+      : cfg.emailChannel.securitySmtpAvailable && cfg.emailChannel.useSecuritySmtp
+        ? '将复用安全设置 SMTP'
+        : '';
+  }
+
+  const smtpDot = document.getElementById('notif-smtp-status-dot');
+  const smtpLabel = document.getElementById('notif-smtp-status-label');
+  if (smtpDot && smtpLabel) {
+    const ready = Boolean(cfg.emailChannel.effectiveSmtpReady);
+    smtpDot.className = `status-dot ${ready ? 'online' : 'offline'}`;
+    smtpLabel.textContent = ready
+      ? cfg.emailChannel.effectiveSmtpSource === 'security'
+        ? '已就绪 · 复用安全通道'
+        : '已就绪'
+      : '未配置';
+  }
+
+  const rulesEl = document.getElementById('notif-rules-list');
+  if (rulesEl) {
+    rulesEl.innerHTML = cfg.rules
+      .map((rule) => {
+        const isWorkReserved = rule.scope === 'work';
+        const scopeLabel = isWorkReserved ? 'Pro 公司 · 预留' : 'Air 个人';
+        let paramsHtml = '';
+        if (rule.source === 'long_task' && !isWorkReserved) {
+          const stallMin = Number(rule.config.stallMinutes ?? 15);
+          paramsHtml = `<div class="notif-rule-params">
+            <label>卡死告警阈值（分钟）
+              <input type="number" min="3" max="120" value="${escapeHtml(String(stallMin))}" data-rule-param="${escapeHtml(rule.id)}" data-param-key="stallMinutes">
+            </label>
+          </div>`;
+        } else if (rule.source === 'live_service' && !isWorkReserved) {
+          const svcName = String(rule.config.serviceName ?? 'odysseus-live');
+          const procPat = String(rule.config.processPattern ?? 'odysseus-live');
+          const healthUrl = String(rule.config.healthUrl ?? '');
+          const signalPath = String(rule.config.signalFilePath ?? '');
+          const maxAge = Number(rule.config.maxSignalAgeMinutes ?? 20);
+          const reqAlways = Boolean(rule.config.requireAlwaysRunning);
+          paramsHtml = `<div class="notif-rule-params">
+            <label>服务名称
+              <input type="text" value="${escapeHtml(svcName)}" data-rule-param="${escapeHtml(rule.id)}" data-param-key="serviceName">
+            </label>
+            <label>进程匹配关键词
+              <input type="text" value="${escapeHtml(procPat)}" data-rule-param="${escapeHtml(rule.id)}" data-param-key="processPattern">
+            </label>
+            <label>健康检查 URL（可选）
+              <input type="url" value="${escapeHtml(healthUrl)}" placeholder="http://127.0.0.1:8080/health" data-rule-param="${escapeHtml(rule.id)}" data-param-key="healthUrl">
+            </label>
+            <label>信号/心跳文件路径（可选）
+              <input type="text" value="${escapeHtml(signalPath)}" placeholder="~/.odysseus/heartbeat.log" data-rule-param="${escapeHtml(rule.id)}" data-param-key="signalFilePath">
+            </label>
+            <label>信号超时阈值（分钟）
+              <input type="number" min="1" max="240" value="${escapeHtml(String(maxAge))}" data-rule-param="${escapeHtml(rule.id)}" data-param-key="maxSignalAgeMinutes">
+            </label>
+            <label class="check-item" style="align-self:end;padding-block-end:0.35rem">
+              <input type="checkbox" ${reqAlways ? 'checked' : ''} data-rule-param-bool="${escapeHtml(rule.id)}" data-param-key="requireAlwaysRunning">
+              <span>要求进程常驻在线</span>
+            </label>
+          </div>`;
+        } else if (rule.source === 'node_health' && !isWorkReserved) {
+          const graceSec = Number(rule.config.offlineGraceSec ?? 90);
+          const quotaPct = Number(rule.config.quotaWarnPercent ?? 15);
+          paramsHtml = `<div class="notif-rule-params">
+            <label>离线宽限时间（秒）
+              <input type="number" min="0" max="600" value="${escapeHtml(String(graceSec))}" data-rule-param="${escapeHtml(rule.id)}" data-param-key="offlineGraceSec">
+            </label>
+            <label>额度预警阈值（%）
+              <input type="number" min="1" max="50" value="${escapeHtml(String(quotaPct))}" data-rule-param="${escapeHtml(rule.id)}" data-param-key="quotaWarnPercent">
+            </label>
+          </div>`;
+        }
+
+        return `<div class="notif-rule-card${isWorkReserved ? ' is-reserved' : ''}" data-rule-id="${escapeHtml(rule.id)}">
+          <div class="notif-rule-head">
+            <div class="notif-rule-title-wrap">
+              <strong>${escapeHtml(rule.name)}</strong>
+              <span class="notif-pop-scope-tag">${escapeHtml(scopeLabel)}</span>
+              <span class="notif-prio-pill ${rule.defaultPriority === 'P0' ? 'is-p0' : rule.defaultPriority === 'P1' ? 'is-p1' : 'is-p2'}">${escapeHtml(rule.defaultPriority)}</span>
+            </div>
+            <label class="check-item" style="margin:0">
+              <input type="checkbox" data-rule-enabled="${escapeHtml(rule.id)}" ${rule.enabled ? 'checked' : ''} ${isWorkReserved ? 'disabled' : ''}>
+              <span>${isWorkReserved ? '预留' : '开启'}</span>
+            </label>
+          </div>
+          <p class="notif-rule-desc">${escapeHtml(rule.description)}</p>
+          ${paramsHtml}
+        </div>`;
+      })
+      .join('');
+  }
+}
+
+function collectNotifSettingsPayload() {
+  const port = Number((document.getElementById('notif-smtp-port') as HTMLInputElement)?.value) || 465;
+  const rawPass = notifSmtpPassEdited
+    ? ((document.getElementById('notif-smtp-pass') as HTMLInputElement)?.value || '').trim()
+    : '';
+  const recipients = ((document.getElementById('notif-email-recipients') as HTMLInputElement)?.value || '')
+    .split(/[,，;\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const rules = (notifSettingsCache?.rules || []).map((rule) => {
+    const enabledInp = document.querySelector<HTMLInputElement>(
+      `[data-rule-enabled="${CSS.escape(rule.id)}"]`,
+    );
+    const nextConfig: Record<string, unknown> = { ...rule.config };
+    for (const inp of document.querySelectorAll<HTMLInputElement>(
+      `[data-rule-param="${CSS.escape(rule.id)}"]`,
+    )) {
+      const key = inp.dataset.paramKey;
+      if (!key) continue;
+      nextConfig[key] = inp.type === 'number' ? Number(inp.value) || 0 : inp.value.trim();
+    }
+    for (const inp of document.querySelectorAll<HTMLInputElement>(
+      `[data-rule-param-bool="${CSS.escape(rule.id)}"]`,
+    )) {
+      const key = inp.dataset.paramKey;
+      if (!key) continue;
+      nextConfig[key] = inp.checked;
+    }
+    return {
+      id: rule.id,
+      enabled: enabledInp ? enabledInp.checked : rule.enabled,
+      config: nextConfig,
+    };
+  });
+
+  return {
+    enabled: Boolean((document.getElementById('notif-master-enabled') as HTMLInputElement)?.checked),
+    quietHours: {
+      enabled: Boolean((document.getElementById('notif-quiet-enabled') as HTMLInputElement)?.checked),
+      start: (document.getElementById('notif-quiet-start') as HTMLInputElement)?.value || '23:00',
+      end: (document.getElementById('notif-quiet-end') as HTMLInputElement)?.value || '08:00',
+      timezone: notifSettingsCache?.quietHours.timezone || 'Asia/Shanghai',
+    },
+    dailyDigest: {
+      enabled: Boolean((document.getElementById('notif-digest-enabled') as HTMLInputElement)?.checked),
+      time: (document.getElementById('notif-digest-time') as HTMLInputElement)?.value || '22:00',
+    },
+    emailChannel: {
+      enabled: Boolean((document.getElementById('notif-email-enabled') as HTMLInputElement)?.checked),
+      useSecuritySmtp: Boolean(
+        (document.getElementById('notif-email-use-sec-smtp') as HTMLInputElement)?.checked,
+      ),
+      recipients,
+      smtp: {
+        host: ((document.getElementById('notif-smtp-host') as HTMLInputElement)?.value || '').trim(),
+        port,
+        secure: Boolean((document.getElementById('notif-smtp-secure') as HTMLInputElement)?.checked),
+        user: ((document.getElementById('notif-smtp-user') as HTMLInputElement)?.value || '').trim(),
+        pass: rawPass || '__KEEP__',
+      },
+    },
+    rules,
+  };
+}
+
 function openSettingsTab(
-  target: 'models' | 'nodes' | 'memory' | 'appearance' | 'security',
+  target: 'models' | 'nodes' | 'notifications' | 'memory' | 'appearance' | 'security',
 ): void {
   const settingsDialog = document.getElementById('settings-dialog') as HTMLDialogElement;
   for (const tab of document.querySelectorAll<HTMLButtonElement>('.settings-tab[data-stab]')) {
     tab.classList.toggle('active', tab.dataset.stab === target);
   }
-  for (const id of ['models', 'nodes', 'memory', 'appearance', 'security']) {
-    document.getElementById(`stab-${id}`)!.hidden = id !== target;
+  for (const id of ['models', 'nodes', 'notifications', 'memory', 'appearance', 'security']) {
+    const el = document.getElementById(`stab-${id}`);
+    if (el) el.hidden = id !== target;
   }
   for (const fbId of [
     'avatar-save-feedback',
@@ -6356,6 +6898,7 @@ function openSettingsTab(
     'identity-save-feedback',
     'soul-save-feedback',
     'memory-save-feedback',
+    'notif-settings-feedback',
   ]) {
     const fbEl = document.getElementById(fbId);
     if (fbEl) fbEl.textContent = '';
@@ -6370,6 +6913,7 @@ function openSettingsTab(
   renderModelRuntimeCard();
   renderProviderChoiceCards();
   renderSettingsMachinesList();
+  if (target === 'notifications') renderNotificationsSettingsView();
   if (target === 'security') renderSecurityMonitorView();
   // Open modal synchronously in 0ms without blocking on network
   if (!settingsDialog.open) settingsDialog.showModal();
@@ -6810,10 +7354,290 @@ async function init(): Promise<void> {
     for (const tab of document.querySelectorAll<HTMLButtonElement>('.settings-tab[data-stab]')) {
       tab.classList.toggle('active', tab.dataset.stab === target);
     }
-    for (const id of ['models', 'nodes', 'memory', 'appearance', 'security']) {
-      document.getElementById(`stab-${id}`)!.hidden = id !== target;
+    for (const id of ['models', 'nodes', 'notifications', 'memory', 'appearance', 'security']) {
+      const el = document.getElementById(`stab-${id}`);
+      if (el) el.hidden = id !== target;
     }
+    if (target === 'notifications') renderNotificationsSettingsView();
     if (target === 'security') renderSecurityMonitorView();
+  });
+
+  // Proactive Notification Bell, Popover Center & Settings Form
+  const notifPopover = document.getElementById('notifications-popover');
+  const notifBellBtn = document.getElementById('btn-notifications-bell');
+  if (notifPopover) {
+    notifPopover.addEventListener('toggle', (ev) => {
+      const toggleEv = ev as Event & { newState?: string };
+      if (toggleEv.newState === 'open') {
+        renderNotificationsList();
+        void loadNotifications();
+      }
+    });
+    if (!('popover' in HTMLElement.prototype)) {
+      notifBellBtn?.addEventListener('click', () => {
+        if (isNotificationsPopoverOpen()) closeNotificationsPopover();
+        else openNotificationsPopover();
+      });
+      document.addEventListener('pointerdown', (ev) => {
+        if (
+          isNotificationsPopoverOpen() &&
+          !notifPopover.contains(ev.target as Node) &&
+          !notifBellBtn?.contains(ev.target as Node)
+        ) {
+          closeNotificationsPopover();
+        }
+      });
+    }
+  }
+
+  document.getElementById('notif-filter-bar')?.addEventListener('click', (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-notif-filter]');
+    const filter = btn?.dataset.notifFilter as 'all' | 'unread' | 'P0' | 'P1' | undefined;
+    if (!filter) return;
+    activeNotifFilter = filter;
+    renderNotificationsList();
+  });
+
+  document.getElementById('btn-notif-read-all')?.addEventListener('click', async () => {
+    notificationsCache = notificationsCache.map((n) => ({
+      ...n,
+      status: 'read',
+      readAt: n.readAt ?? Date.now(),
+    }));
+    unreadNotificationCount = 0;
+    p0UnreadNotificationCount = 0;
+    renderNotificationBellBadge();
+    renderNotificationsList();
+    await apiFetch('/api/v1/notifications/read-all', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+  });
+
+  document.getElementById('btn-notif-open-settings')?.addEventListener('click', () => {
+    closeNotificationsPopover();
+    openSettingsTab('notifications');
+  });
+
+  document.getElementById('btn-notif-probe-now')?.addEventListener('click', async () => {
+    const fb = document.getElementById('notif-pop-feedback');
+    if (fb) fb.textContent = '巡检中…';
+    const r = await apiFetch('/api/v1/notifications/probe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    if (r.ok) {
+      await loadNotifications();
+      if (fb) fb.textContent = '已完成巡检';
+    } else if (fb) {
+      fb.textContent = '巡检失败';
+    }
+  });
+
+  document.getElementById('notifications-list')?.addEventListener('click', async (ev) => {
+    const target = ev.target as HTMLElement;
+
+    const readBtn = target.closest<HTMLButtonElement>('[data-notif-read]');
+    if (readBtn?.dataset.notifRead) {
+      const id = readBtn.dataset.notifRead;
+      const item = notificationsCache.find((n) => n.notificationId === id);
+      if (item && item.status === 'unread') {
+        item.status = 'read';
+        item.readAt = Date.now();
+        unreadNotificationCount = Math.max(0, unreadNotificationCount - 1);
+        recomputeP0UnreadCount();
+        renderNotificationBellBadge();
+        renderNotificationsList();
+      }
+      await apiFetch(`/api/v1/notifications/${encodeURIComponent(id)}/read`, { method: 'POST' });
+      return;
+    }
+
+    const fbBtn = target.closest<HTMLButtonElement>('[data-notif-fb]');
+    if (fbBtn?.dataset.notifFb && fbBtn.dataset.notifFbId) {
+      const id = fbBtn.dataset.notifFbId;
+      const feedback = fbBtn.dataset.notifFb as 'mute_similar' | 'raise_priority';
+      const popFb = document.getElementById('notif-pop-feedback');
+      if (popFb) popFb.textContent = '正在写入记忆…';
+      const r = await apiFetch(`/api/v1/notifications/${encodeURIComponent(id)}/feedback`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ feedback }),
+      });
+      const out = (await r.json().catch(() => ({}))) as {
+        notification?: NotificationItem;
+        memorySaved?: boolean;
+        unreadCount?: number;
+      };
+      if (r.ok && out.notification) {
+        const idx = notificationsCache.findIndex((n) => n.notificationId === id);
+        if (idx !== -1) notificationsCache[idx] = out.notification;
+        if (typeof out.unreadCount === 'number') unreadNotificationCount = out.unreadCount;
+        recomputeP0UnreadCount();
+        renderNotificationBellBadge();
+        renderNotificationsList();
+        if (popFb) {
+          popFb.textContent = out.memorySaved
+            ? feedback === 'mute_similar'
+              ? '已静音同类并写入记忆'
+              : '已提高关注并写入记忆'
+            : '已保存偏好';
+        }
+      }
+      return;
+    }
+
+    const openBtn = target.closest<HTMLButtonElement>('[data-notif-open]');
+    if (openBtn?.dataset.notifOpen) {
+      const id = openBtn.dataset.notifOpen;
+      const item = notificationsCache.find((n) => n.notificationId === id);
+      if (!item) return;
+      if (item.status === 'unread') {
+        item.status = 'read';
+        unreadNotificationCount = Math.max(0, unreadNotificationCount - 1);
+        recomputeP0UnreadCount();
+        renderNotificationBellBadge();
+        void apiFetch(`/api/v1/notifications/${encodeURIComponent(id)}/read`, { method: 'POST' });
+      }
+      closeNotificationsPopover();
+
+      if (item.targetInteractionId) {
+        const hitl = state.pendingInteractions.find(
+          (i) => i.interactionId === item.targetInteractionId,
+        );
+        if (item.targetThreadId) {
+          await selectThread(item.targetThreadId);
+        }
+        if (hitl) {
+          openHitlModal(hitl);
+          return;
+        }
+      }
+      const targetId = item.targetThreadId || item.targetTaskId;
+      if (targetId) {
+        const exists =
+          state.conversations.some((c) => c.conversationId === targetId) ||
+          state.tasks.some((t) => t.taskId === targetId);
+        if (exists) {
+          await selectThread(targetId);
+          return;
+        }
+      }
+      if (item.actionUrl?.includes('open=nodes')) {
+        openSettingsTab('nodes');
+      } else if (item.actionUrl?.includes('open=models')) {
+        openSettingsTab('models');
+      }
+    }
+  });
+
+  document.getElementById('notif-smtp-presets-bar')?.addEventListener('click', (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-notif-smtp-preset]');
+    if (!btn?.dataset.notifSmtpPreset) return;
+    const hostInp = document.getElementById('notif-smtp-host') as HTMLInputElement;
+    const portInp = document.getElementById('notif-smtp-port') as HTMLInputElement;
+    const secureInp = document.getElementById('notif-smtp-secure') as HTMLInputElement;
+    const userInp = document.getElementById('notif-smtp-user') as HTMLInputElement;
+    if (btn.dataset.notifSmtpPreset === 'qq') {
+      hostInp.value = 'smtp.qq.com';
+      portInp.value = '465';
+      secureInp.checked = true;
+      userInp.placeholder = 'yourname@qq.com';
+    } else if (btn.dataset.notifSmtpPreset === 'gmail') {
+      hostInp.value = 'smtp.gmail.com';
+      portInp.value = '465';
+      secureInp.checked = true;
+      userInp.placeholder = 'yourname@gmail.com';
+    } else if (btn.dataset.notifSmtpPreset === '163') {
+      hostInp.value = 'smtp.163.com';
+      portInp.value = '465';
+      secureInp.checked = true;
+      userInp.placeholder = 'yourname@163.com';
+    }
+  });
+
+  const notifPassEl = document.getElementById('notif-smtp-pass') as HTMLInputElement | null;
+  if (notifPassEl) {
+    const markEdited = (ev: Event) => {
+      if (ev.isTrusted) notifSmtpPassEdited = true;
+    };
+    notifPassEl.addEventListener('beforeinput', markEdited);
+    notifPassEl.addEventListener('paste', markEdited);
+    notifPassEl.addEventListener('drop', markEdited);
+    notifPassEl.addEventListener('input', () => {
+      if (!notifPassEl.value.trim()) notifSmtpPassEdited = false;
+    });
+  }
+
+  document.getElementById('notif-settings-form')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const fb = document.getElementById('notif-settings-feedback')!;
+    fb.textContent = '保存中…';
+    const payload = collectNotifSettingsPayload();
+    const r = await apiFetch('/api/v1/notifications/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const out = (await r.json().catch(() => ({}))) as {
+      ok?: boolean;
+      settings?: ProactiveNotificationSettingsData;
+      error?: string;
+    };
+    if (!r.ok) {
+      fb.textContent = out.error || `保存失败 · HTTP ${r.status}`;
+      return;
+    }
+    if (out.settings) {
+      notifSettingsCache = out.settings;
+      renderNotificationsSettingsView();
+    }
+    fb.textContent = '已保存主动通知配置';
+  });
+
+  document.getElementById('btn-notif-test-email')?.addEventListener('click', async () => {
+    const fb = document.getElementById('notif-settings-feedback')!;
+    fb.textContent = '正在发送测试邮件…';
+    const payload = collectNotifSettingsPayload();
+    const r = await apiFetch('/api/v1/notifications/test-email', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        to: payload.emailChannel.recipients[0] || payload.emailChannel.smtp.user,
+        useSecuritySmtp: payload.emailChannel.useSecuritySmtp,
+        smtp: payload.emailChannel.smtp,
+      }),
+    });
+    const out = (await r.json().catch(() => ({}))) as { ok?: boolean; detail?: string; error?: string };
+    fb.textContent = r.ok ? out.detail || '测试邮件已发送' : out.error || '发送失败';
+  });
+
+  document.getElementById('btn-notif-send-digest')?.addEventListener('click', async () => {
+    const fb = document.getElementById('notif-settings-feedback')!;
+    fb.textContent = '正在生成并发送今日简报…';
+    const r = await apiFetch('/api/v1/notifications/digest/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    const out = (await r.json().catch(() => ({}))) as {
+      ok?: boolean;
+      emailDelivered?: boolean;
+      emailError?: string | null;
+      error?: string;
+    };
+    if (!r.ok) {
+      fb.textContent = out.error || '发送失败';
+      return;
+    }
+    fb.textContent = out.emailDelivered
+      ? '今日简报已推送至站内与邮箱'
+      : out.emailError
+        ? `已生成站内简报（邮件投递失败：${out.emailError}）`
+        : '今日简报已生成至站内通知';
+    void loadNotifications();
   });
 
   // Security Audit Filter, Session Revocation, Digest Email & SMTP Configuration
@@ -8087,18 +8911,40 @@ async function init(): Promise<void> {
     const params = new URLSearchParams(location.search);
     const targetThread = params.get('thread');
     const targetTask = params.get('task');
-    const targetId = targetTask || targetThread;
-    if (!targetId) return;
-    const exists =
-      state.conversations.some((c) => c.conversationId === targetId) ||
-      state.tasks.some((t) => t.taskId === targetId);
-    if (exists) {
-      await selectThread(targetId);
+    const targetHitl = params.get('hitl');
+    const openView = params.get('open');
+    const targetId = targetThread || targetTask;
+    if (targetId) {
+      const exists =
+        state.conversations.some((c) => c.conversationId === targetId) ||
+        state.tasks.some((t) => t.taskId === targetId);
+      if (exists) {
+        await selectThread(targetId);
+      }
     }
-    params.delete('thread');
-    params.delete('task');
-    const cleanSearch = params.toString();
-    history.replaceState(null, '', `${location.pathname}${cleanSearch ? `?${cleanSearch}` : ''}${location.hash}`);
+    if (targetHitl) {
+      const pending = state.pendingInteractions.find((i) => i.interactionId === targetHitl);
+      if (pending) {
+        openHitlModal(pending);
+      }
+    }
+    if (openView === 'notifications') {
+      openNotificationsPopover();
+    } else if (openView === 'notifications-settings') {
+      openSettingsTab('notifications');
+    } else if (openView === 'nodes') {
+      openSettingsTab('nodes');
+    } else if (openView === 'models') {
+      openSettingsTab('models');
+    }
+    if (targetThread || targetTask || targetHitl || openView) {
+      params.delete('thread');
+      params.delete('task');
+      params.delete('hitl');
+      params.delete('open');
+      const cleanSearch = params.toString();
+      history.replaceState(null, '', `${location.pathname}${cleanSearch ? `?${cleanSearch}` : ''}${location.hash}`);
+    }
   }
 
   // Auth check & Email OTP / Bootstrap Login

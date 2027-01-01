@@ -23,14 +23,20 @@ import {
   type InteractionDecision,
   type InteractionLineComment,
   type InteractionResolvedBy,
+  type LocalServiceProbeConfig,
   type MessageAttachment,
   type ModelEndpointConfig,
   type NodeBenchResult,
   type NodeInspectResult,
+  type NotificationFeedbackKind,
+  type NotificationPriority,
+  type NotificationScope,
+  type NotificationStatus,
   type SecurityAuditRecord,
   type TaskAttachmentPayload,
   type TaskRecord,
   type ThreadMessageRecord,
+  type WatchRule,
 } from '@dva/protocol';
 import { HubDatabase } from './db.js';
 import {
@@ -52,11 +58,15 @@ import { FeishuLongConnAdapter } from './feishu-adapter.js';
 import { MemoryReflector, matchProject, extractRules } from './memory-reflector.js';
 import { FileFirstContextEngine } from './context-memory.js';
 import { NamedSseBroker } from './sse-broker.js';
+import type { MailSenderFn } from './notification-channels.js';
+import { ProactiveNotificationEngine } from './proactive-engine.js';
 
 export interface DvaHubOptions {
   config: HubConfig;
   webDistDir?: string;
   allowDevAutoRegister?: boolean;
+  proactiveMailSender?: MailSenderFn;
+  proactiveNow?: () => number;
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -369,6 +379,8 @@ export class DvaHubServer {
   public readonly modalityResolver: ReplyModalityResolver;
   public readonly voiceEngine: VoiceEngine;
   public readonly feishu: FeishuLongConnAdapter;
+  public readonly proactive: ProactiveNotificationEngine;
+  private readonly lastKnownMachineStatus = new Map<string, 'online' | 'offline'>();
 
   private readonly httpServer: http.Server;
   private readonly wssNode = new WebSocketServer({ noServer: true });
@@ -539,6 +551,24 @@ export class DvaHubServer {
       },
     );
 
+    this.proactive = new ProactiveNotificationEngine({
+      db: this.db,
+      contextEngine: this.contextEngine,
+      broadcast,
+      getAssistantName: () => this.getAssistantProfile().name,
+      getPublicBaseUrl: () => this.options.config.server.public_base_url,
+      getSecuritySmtp: () => {
+        const sec = this.getSecurityConfig();
+        return { smtp: sec.smtp, recipients: sec.reporting.recipients };
+      },
+      getBrainRuntime: () => this.brain.getRuntimeSnapshot(this.db.listMachines()),
+      inspectOnlineMachines: (probes) => this.collectOnlineNodesInspection('', probes),
+      isMachineOnline: (machineId) => this.nodeMux.isMachineOnline(machineId),
+      requiredAdminToken: this.requiredAdminToken,
+      sendMail: options.proactiveMailSender,
+      now: options.proactiveNow,
+    });
+
     this.interactionBus.onInteractionCreated((rec) => {
       void this.feishu.notifyInteractionCreated(rec);
       const msg = this.db.addThreadMessage({
@@ -570,6 +600,7 @@ export class DvaHubServer {
 
       const sec = this.getSecurityConfig();
       const assistantName = this.getAssistantProfile().name;
+      void this.proactive.onInteractionCreated(rec, task).catch(() => undefined);
       if (sec.reporting.notifyOnHighRiskHitl && isSmtpConfigured(sec.smtp)) {
         void this.sendSecurityReportEmail({
           subject: `[${assistantName} 待确认] 高风险操作拦截 · ${task?.title || rec.kind}`,
@@ -588,6 +619,8 @@ export class DvaHubServer {
     });
     this.interactionBus.onInteractionResolved((rec) => {
       this.feishu.notifyInteractionResolved(rec);
+      const task = this.db.getTask(rec.taskId);
+      void this.proactive.onInteractionResolved(rec, task).catch(() => undefined);
       this.recordAudit({
         category: 'hitl',
         action: 'hitl.resolved',
@@ -631,6 +664,7 @@ export class DvaHubServer {
     this.nodeMux.startHeartbeat(20_000);
     this.sseBroker.startHeartbeat(15_000);
     this.interactionBus.startTimeoutSweeper(60_000);
+    this.proactive.start(60_000);
     void this.brain.warmup();
     await this.feishu.start();
 
@@ -640,6 +674,7 @@ export class DvaHubServer {
   }
 
   async stop(): Promise<void> {
+    this.proactive.stop();
     this.interactionBus.stopTimeoutSweeper();
     this.brain.dispose();
     this.sseBroker.closeAll();
@@ -1731,6 +1766,7 @@ export class DvaHubServer {
     });
 
     if (!task.parentTaskId) {
+      void this.proactive.onTaskCompleted(task).catch(() => undefined);
       const sec = this.getSecurityConfig();
       const shouldEmail =
         isSmtpConfigured(sec.smtp) &&
@@ -2499,6 +2535,7 @@ export class DvaHubServer {
         const modelCfgs = this.brain.getConfigs();
         const machines = this.db.listMachines();
         const assistantProfile = this.getAssistantProfile();
+        const notifCounts = this.db.getUnreadNotificationCounts();
         this.sendJson(res, 200, {
           features: this.options.config.features,
           capabilities: this.getHubCapabilities(),
@@ -2509,6 +2546,8 @@ export class DvaHubServer {
           tasks: this.db.listTasks(50),
           conversations: this.db.listConversations(60),
           pendingInteractions: this.db.listPendingInteractions(),
+          unreadNotificationCount: notifCounts.unreadCount,
+          p0UnreadNotificationCount: notifCounts.p0UnreadCount,
           brainRuntime: this.brain.getRuntimeSnapshot(machines),
           brainProviders: this.brain.getProviderChoices(machines),
           brainSummary: {
@@ -3110,6 +3149,185 @@ export class DvaHubServer {
           ...profile,
           isCustom: profile.isCustomAvatar,
         });
+        return;
+      }
+
+      // ======================================================================
+      // Proactive Perception & Notification Center APIs
+      // ======================================================================
+
+      if (method === 'GET' && pathname === '/api/v1/notifications') {
+        const statusParam = url.searchParams.get('status') || 'all';
+        const priorityParam = url.searchParams.get('priority') || 'all';
+        const scopeParam = url.searchParams.get('scope') || 'all';
+        const limit = Number(url.searchParams.get('limit') || '60');
+        const status = (
+          statusParam === 'unread' || statusParam === 'read' || statusParam === 'archived'
+            ? statusParam
+            : 'all'
+        ) as 'all' | NotificationStatus;
+        const priority = (
+          priorityParam === 'P0' || priorityParam === 'P1' || priorityParam === 'P2'
+            ? priorityParam
+            : 'all'
+        ) as 'all' | NotificationPriority;
+        const scope = (
+          scopeParam === 'personal' || scopeParam === 'work' ? scopeParam : 'all'
+        ) as 'all' | NotificationScope;
+
+        const notifications = this.db.listNotifications({ status, priority, scope, limit });
+        const counts = this.db.getUnreadNotificationCounts();
+        this.sendJson(res, 200, {
+          notifications,
+          unreadCount: counts.unreadCount,
+          p0UnreadCount: counts.p0UnreadCount,
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/v1/notifications/read-all') {
+        const body = await this.readJsonBody<{ scope?: NotificationScope }>(req);
+        const scope = body.scope === 'personal' || body.scope === 'work' ? body.scope : undefined;
+        this.db.markAllNotificationsRead(scope);
+        const counts = this.db.getUnreadNotificationCounts();
+        this.broadcastEvent({
+          type: 'notifications.read_all',
+          unreadCount: counts.unreadCount,
+        });
+        this.sendJson(res, 200, {
+          ok: true,
+          unreadCount: counts.unreadCount,
+          p0UnreadCount: counts.p0UnreadCount,
+        });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/v1/notifications/settings') {
+        this.sendJson(res, 200, {
+          settings: this.proactive.getSanitizedSettings(),
+        });
+        return;
+      }
+
+      if (method === 'PUT' && pathname === '/api/v1/notifications/settings') {
+        const body = await this.readJsonBody<{
+          enabled?: boolean;
+          activeScopes?: NotificationScope[];
+          quietHours?: { enabled?: boolean; start?: string; end?: string; timezone?: string };
+          dailyDigest?: { enabled?: boolean; time?: string };
+          emailChannel?: {
+            enabled?: boolean;
+            useSecuritySmtp?: boolean;
+            recipients?: string[];
+            smtp?: Partial<SmtpConfig>;
+          };
+          rules?: Array<Partial<WatchRule> & { id: string }>;
+          mutedDedupePrefixes?: string[];
+          elevatedDedupePrefixes?: string[];
+        }>(req);
+        try {
+          this.proactive.updateSettings(body);
+          const tok = this.extractAuthToken(req, url);
+          const sess = tok ? this.db.getWebSessionByToken(tok) : null;
+          this.recordAudit({
+            category: 'config',
+            action: 'config.notifications_updated',
+            severity: 'info',
+            actor: sess?.email || 'admin',
+            ipAddress: extractClientIp(req),
+            summary: '已更新主动感知与通知系统配置',
+          });
+          this.sendJson(res, 200, {
+            ok: true,
+            settings: this.proactive.getSanitizedSettings(),
+          });
+        } catch (err) {
+          this.sendJson(res, 400, {
+            ok: false,
+            error: err instanceof Error ? err.message : '保存主动通知配置失败',
+          });
+        }
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/v1/notifications/test-email') {
+        const body = await this.readJsonBody<{
+          to?: string;
+          useSecuritySmtp?: boolean;
+          smtp?: Partial<SmtpConfig>;
+        }>(req);
+        const result = await this.proactive.sendTestEmail(body);
+        this.sendJson(res, result.ok ? 200 : result.error?.includes('填写') || result.error?.includes('自动填充') ? 400 : 502, result);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/v1/notifications/digest/send') {
+        const outcome = await this.proactive.generateAndSendDailyDigest({ force: true });
+        this.sendJson(res, 200, {
+          ok: outcome.accepted,
+          notification: outcome.notification,
+          emailAttempted: Boolean(outcome.emailAttempted),
+          emailDelivered: Boolean(outcome.emailDelivered),
+          emailError: outcome.emailError || null,
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/v1/notifications/probe') {
+        const report = await this.proactive.runEvaluationCycle();
+        const counts = this.db.getUnreadNotificationCounts();
+        this.sendJson(res, 200, {
+          ok: true,
+          ...report,
+          unreadCount: counts.unreadCount,
+          p0UnreadCount: counts.p0UnreadCount,
+        });
+        return;
+      }
+
+      const notifReadMatch = pathname.match(/^\/api\/v1\/notifications\/([^/]+)\/read$/);
+      if (method === 'POST' && notifReadMatch) {
+        const notifId = decodeURIComponent(notifReadMatch[1]!);
+        const updated = this.db.markNotificationRead(notifId);
+        if (!updated) {
+          this.sendJson(res, 404, { error: '通知不存在' });
+          return;
+        }
+        const counts = this.db.getUnreadNotificationCounts();
+        this.broadcastEvent({
+          type: 'notification.updated',
+          notification: updated,
+          unreadCount: counts.unreadCount,
+        });
+        this.sendJson(res, 200, {
+          ok: true,
+          notification: updated,
+          unreadCount: counts.unreadCount,
+          p0UnreadCount: counts.p0UnreadCount,
+        });
+        return;
+      }
+
+      const notifFeedbackMatch = pathname.match(/^\/api\/v1\/notifications\/([^/]+)\/feedback$/);
+      if (method === 'POST' && notifFeedbackMatch) {
+        const notifId = decodeURIComponent(notifFeedbackMatch[1]!);
+        const body = await this.readJsonBody<{ feedback?: NotificationFeedbackKind }>(req);
+        if (body.feedback !== 'mute_similar' && body.feedback !== 'raise_priority') {
+          this.sendJson(res, 400, { error: '无效的反馈类型' });
+          return;
+        }
+        try {
+          const result = await this.proactive.submitFeedback(notifId, body.feedback);
+          const counts = this.db.getUnreadNotificationCounts();
+          this.sendJson(res, 200, {
+            ok: true,
+            ...result,
+            unreadCount: counts.unreadCount,
+            p0UnreadCount: counts.p0UnreadCount,
+          });
+        } catch (err) {
+          this.sendJson(res, 404, { error: err instanceof Error ? err.message : '操作失败' });
+        }
         return;
       }
 
@@ -4517,7 +4735,10 @@ export class DvaHubServer {
     });
   }
 
-  private async collectOnlineNodesInspection(queryText: string): Promise<NodeInspectResult[]> {
+  private async collectOnlineNodesInspection(
+    queryText: string,
+    serviceProbes?: LocalServiceProbeConfig[],
+  ): Promise<NodeInspectResult[]> {
     const onlineMachines = this.db
       .listMachines()
       .filter((m) => m.status === 'online' && this.nodeMux.isMachineOnline(m.machineId));
@@ -4526,7 +4747,15 @@ export class DvaHubServer {
     const settled = await Promise.all(
       onlineMachines.map(async (m) => {
         const res = await this.nodeMux
-          .sendRequest<NodeInspectResult>(m.machineId, 'node.inspect', { query: queryText }, 2800)
+          .sendRequest<NodeInspectResult>(
+            m.machineId,
+            'node.inspect',
+            {
+              query: queryText,
+              ...(serviceProbes && serviceProbes.length > 0 ? { serviceProbes } : {}),
+            },
+            serviceProbes && serviceProbes.length > 0 ? 4500 : 2800,
+          )
           .catch(() => null);
         if (!res) return null;
         if (m.dataCompliance) {
@@ -4554,9 +4783,19 @@ export class DvaHubServer {
       }
     }
 
-    // Mirror client execution milestones & machine transitions into Security Audit Monitor
+    // Mirror client execution milestones & machine transitions into Security Audit Monitor & Proactive Engine
+    if (ev.type === 'machine.updated') {
+      const prevStatus = this.lastKnownMachineStatus.get(ev.machine.machineId);
+      this.lastKnownMachineStatus.set(ev.machine.machineId, ev.machine.status);
+      void this.proactive.onMachineUpdated(ev.machine, prevStatus).catch(() => undefined);
+    }
+
     if (ev.type === 'milestone.created') {
       const m = ev.milestone;
+      const taskForMilestone = this.db.getTask(m.taskId);
+      if (taskForMilestone) {
+        void this.proactive.onTaskMilestone(taskForMilestone, m).catch(() => undefined);
+      }
       if (
         (m.phase === 'activity' || m.phase === 'dispatched') &&
         !/^Codex 执行 (userMessage|agentMessage|reasoning)$/i.test(m.summaryText.trim())

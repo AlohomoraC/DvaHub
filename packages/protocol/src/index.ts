@@ -7,3 +7,4 @@ export * from './voice-utils.js';
 export * from './compliance.js';
 export * from './agent-network.js';
 export * from './auth.js';
+export * from './notifications.js';

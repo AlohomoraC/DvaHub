@@ -12,7 +12,7 @@
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="icon" id="site-favicon-link" href="./favicon.png?v=black" type="image/png">
   <link rel="apple-touch-icon" id="site-apple-icon-link" href="./favicon.png?v=black">
-  <link rel="stylesheet" href="./styles.css?v=51">
+  <link rel="stylesheet" href="./styles.css?v=52">
 </head>
 <body>
   <div class="workspace-shell" id="workspace-shell">
@@ -80,6 +80,55 @@
         </div>
 
         <div class="stage-header-devices" id="header-devices-bar"></div>
+
+        <div class="stage-header-notif">
+          <button
+            type="button"
+            class="icon-btn notif-bell-btn"
+            id="btn-notifications-bell"
+            popovertarget="notifications-popover"
+            aria-label="通知中心"
+            title="通知中心"
+          >
+            <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M15 7.5a5 5 0 0 0-10 0c0 4.5-2 5.75-2 5.75h14s-2-1.25-2-5.75"></path>
+              <path d="M8.5 16.5a1.8 1.8 0 0 0 3 0"></path>
+            </svg>
+            <span class="notif-bell-badge" id="notif-bell-badge" hidden>0</span>
+          </button>
+
+          <div id="notifications-popover" popover="auto" class="notif-popover" aria-label="主动通知中心">
+            <div class="notif-pop-header">
+              <div class="notif-pop-title-row">
+                <h2 class="notif-pop-title">通知</h2>
+                <span class="notif-pop-scope-tag">Air 个人</span>
+              </div>
+              <div class="notif-pop-head-actions">
+                <button type="button" class="link-btn" id="btn-notif-read-all">全部已读</button>
+                <button type="button" class="icon-btn notif-head-icon-btn" id="btn-notif-open-settings" aria-label="主动通知设置" title="主动通知设置">
+                  <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="10" cy="10" r="2.75"></circle>
+                    <path d="M16.2 12.1a1.3 1.3 0 0 0 .26 1.43l.05.05a1.55 1.55 0 1 1-2.2 2.2l-.05-.05a1.3 1.3 0 0 0-1.43-.26 1.3 1.3 0 0 0-.78 1.19v.14a1.55 1.55 0 1 1-3.1 0v-.08a1.3 1.3 0 0 0-.85-1.19 1.3 1.3 0 0 0-1.43.26l-.05.05a1.55 1.55 0 1 1-2.2-2.2l.05-.05a1.3 1.3 0 0 0 .26-1.43 1.3 1.3 0 0 0-1.19-.78h-.14a1.55 1.55 0 1 1 0-3.1h.08a1.3 1.3 0 0 0 1.19-.85 1.3 1.3 0 0 0-.26-1.43l-.05-.05a1.55 1.55 0 1 1 2.2-2.2l.05.05a1.3 1.3 0 0 0 1.43.26h.06a1.3 1.3 0 0 0 .78-1.19v-.14a1.55 1.55 0 1 1 3.1 0v.08a1.3 1.3 0 0 0 .78 1.19 1.3 1.3 0 0 0 1.43-.26l.05-.05a1.55 1.55 0 1 1 2.2 2.2l-.05.05a1.3 1.3 0 0 0-.26 1.43v.06a1.3 1.3 0 0 0 1.19.78h.14a1.55 1.55 0 1 1 0 3.1h-.08a1.3 1.3 0 0 0-1.19.78z"></path>
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="notif-filter-bar" id="notif-filter-bar">
+              <button type="button" class="chip-btn active" data-notif-filter="all">全部</button>
+              <button type="button" class="chip-btn" data-notif-filter="unread">未读</button>
+              <button type="button" class="chip-btn" data-notif-filter="P0">P0 告警</button>
+              <button type="button" class="chip-btn" data-notif-filter="P1">P1 进展</button>
+            </div>
+
+            <div class="notif-pop-list" id="notifications-list"></div>
+
+            <div class="notif-pop-footer">
+              <button type="button" class="btn-ghost btn-xs" id="btn-notif-probe-now">立即巡检</button>
+              <span id="notif-pop-feedback" class="muted-text" role="status" aria-live="polite"></span>
+            </div>
+          </div>
+        </div>
 
         <div class="stage-header-actions" id="stage-task-actions" hidden>
           <button type="button" class="toolbar-btn primary-tint" id="btn-stage-retry" hidden>重新执行</button>
@@ -380,6 +429,7 @@
       <nav class="settings-tabs" aria-label="设置分类">
         <button type="button" class="settings-tab active" data-stab="models">模型</button>
         <button type="button" class="settings-tab" data-stab="nodes">客户端</button>
+        <button type="button" class="settings-tab" data-stab="notifications">主动通知</button>
         <button type="button" class="settings-tab" data-stab="memory">记忆</button>
         <button type="button" class="settings-tab" data-stab="appearance">外观</button>
         <button type="button" class="settings-tab" data-stab="security">安全</button>
@@ -466,6 +516,144 @@
 
           <div id="pair-wizard-box" class="onboard-box" hidden></div>
           <div id="machines-list" class="stack-list"></div>
+        </section>
+
+        <!-- Proactive Perception & Notifications -->
+        <section id="stab-notifications" class="stack-list" hidden>
+          <div class="row-between">
+            <div class="nodes-head-group">
+              <h2 class="pane-title">主动通知</h2>
+              <span class="active-version-pill" id="notif-scope-badge">
+                <span class="status-dot online"></span>
+                <span>Air 个人事项</span>
+              </span>
+            </div>
+            <label class="check-item notif-master-toggle">
+              <input type="checkbox" id="notif-master-enabled" checked>
+              <span>启用主动感知</span>
+            </label>
+          </div>
+
+          <form id="notif-settings-form" class="stack-list">
+            <div class="notif-settings-card stack-list">
+              <div class="row-between">
+                <h3 class="sub-heading" style="margin:0">防打扰与每日简报</h3>
+                <button type="button" class="btn-secondary btn-xs" id="btn-notif-send-digest">立即发送简报</button>
+              </div>
+              <div class="field-grid">
+                <label class="check-item span-2">
+                  <input type="checkbox" id="notif-quiet-enabled" checked>
+                  <span>开启夜间免打扰</span>
+                </label>
+                <label for="notif-quiet-start">免打扰开始
+                  <input type="time" id="notif-quiet-start" value="23:00">
+                </label>
+                <label for="notif-quiet-end">免打扰结束
+                  <input type="time" id="notif-quiet-end" value="08:00">
+                </label>
+                <label class="check-item">
+                  <input type="checkbox" id="notif-digest-enabled" checked>
+                  <span>开启每日战报简报</span>
+                </label>
+                <label for="notif-digest-time">每日简报时间
+                  <input type="time" id="notif-digest-time" value="22:00">
+                </label>
+              </div>
+            </div>
+
+            <div class="notif-settings-card stack-list">
+              <div class="row-between">
+                <h3 class="sub-heading" style="margin:0">监控规则</h3>
+                <span class="muted-text" id="notif-rules-scope-note" style="margin:0">个人生效 · 公司预留</span>
+              </div>
+              <div id="notif-rules-list" class="stack-list"></div>
+            </div>
+
+            <div class="notif-settings-card stack-list">
+              <div class="row-between">
+                <h3 class="sub-heading" style="margin:0">SMTP 邮箱推送</h3>
+                <span class="active-version-pill" id="notif-smtp-status-badge">
+                  <span class="status-dot offline" id="notif-smtp-status-dot"></span>
+                  <span id="notif-smtp-status-label">未配置</span>
+                </span>
+              </div>
+
+              <div class="check-grid">
+                <label class="check-item">
+                  <input type="checkbox" id="notif-email-enabled" checked>
+                  <span>启用邮件通道</span>
+                </label>
+                <label class="check-item">
+                  <input type="checkbox" id="notif-email-use-sec-smtp" checked>
+                  <span>复用安全设置 SMTP</span>
+                </label>
+              </div>
+
+              <div class="preset-bar" id="notif-smtp-presets-bar">
+                <button type="button" class="chip-btn" data-notif-smtp-preset="qq">QQ 邮箱</button>
+                <button type="button" class="chip-btn" data-notif-smtp-preset="gmail">Gmail</button>
+                <button type="button" class="chip-btn" data-notif-smtp-preset="163">163 邮箱</button>
+              </div>
+
+              <div class="field-grid">
+                <label class="span-2" for="notif-email-recipients">收件邮箱
+                  <input
+                    type="text"
+                    id="notif-email-recipients"
+                    placeholder="you@example.com"
+                    autocomplete="off"
+                  >
+                </label>
+                <label for="notif-smtp-host">SMTP 服务器
+                  <input type="text" id="notif-smtp-host" placeholder="例 smtp.qq.com" autocomplete="off">
+                </label>
+                <label for="notif-smtp-port">SMTP 端口
+                  <input type="number" id="notif-smtp-port" value="465">
+                </label>
+                <label for="notif-smtp-user">发件邮箱
+                  <input
+                    type="text"
+                    inputmode="email"
+                    id="notif-smtp-user"
+                    name="dva_notif_smtp_user"
+                    placeholder="填写发件邮箱"
+                    autocomplete="off"
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck="false"
+                  >
+                </label>
+                <label for="notif-smtp-pass">
+                  <span class="field-label-row">
+                    <span>SMTP 授权码</span>
+                    <small id="notif-smtp-pass-hint" class="muted-text" style="margin:0;font-weight:400"></small>
+                  </span>
+                  <input
+                    type="password"
+                    id="notif-smtp-pass"
+                    name="dva_notif_smtp_pass"
+                    placeholder="留空则保留当前授权码"
+                    autocomplete="new-password"
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck="false"
+                    data-lpignore="true"
+                    data-1p-ignore="true"
+                  >
+                </label>
+                <label class="check-item span-2">
+                  <input type="checkbox" id="notif-smtp-secure" checked>
+                  <span>启用 SSL/TLS 加密连接</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="row-actions">
+              <button type="submit" class="btn-primary" id="btn-save-notif-settings">保存通知配置</button>
+              <button type="button" class="btn-secondary" id="btn-notif-test-email">发送测试邮件</button>
+              <span id="notif-settings-feedback" class="muted-text" role="status" aria-live="polite"></span>
+            </div>
+          </form>
         </section>
 
         <!-- Memory (Top) & Soul (Bottom) -->

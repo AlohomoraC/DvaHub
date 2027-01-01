@@ -6,6 +6,8 @@ import { readCodexActivity, selectNativeThreads } from './codex-activity.js';
 import {
   expandHomePath,
   type LocalProjectRepoProgressSnapshot,
+  type LocalServiceProbeConfig,
+  type LocalServiceProbeResult,
   type NodeConfig,
   type NodeInspectParams,
   type NodeInspectResult,
@@ -345,5 +347,157 @@ export function inspectLocalClientState(
     nativeThreadCount: allThreads.length,
     ...(warnings.length ? { sessionReadWarnings: warnings } : {}),
     repos,
+  };
+}
+
+function checkProcessPatternAlive(pattern: string): { alive: boolean; count: number } {
+  const clean = pattern.trim();
+  if (!clean) return { alive: false, count: 0 };
+  try {
+    const out = execFileSync('pgrep', ['-f', '--', clean], {
+      timeout: 1500,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+      .toString('utf8')
+      .trim();
+    const pids = out
+      .split(/\r?\n/)
+      .map((s) => Number(s.trim()))
+      .filter((pid) => Number.isFinite(pid) && pid > 0 && pid !== process.pid);
+    return { alive: pids.length > 0, count: pids.length };
+  } catch {
+    return { alive: false, count: 0 };
+  }
+}
+
+export async function probeLocalService(
+  probe: LocalServiceProbeConfig,
+): Promise<LocalServiceProbeResult> {
+  const checkedAt = Date.now();
+  let processAlive: boolean | null = null;
+  let processCount = 0;
+  let healthOk: boolean | null = null;
+  let healthStatus: number | null = null;
+  let healthError: string | null = null;
+  let signalFileExists: boolean | null = null;
+  let signalAgeMinutes: number | null = null;
+  let signalStale = false;
+  let riskTriggered = false;
+  const riskMatches: string[] = [];
+  const issues: string[] = [];
+
+  if (probe.processPattern && probe.processPattern.trim()) {
+    const proc = checkProcessPatternAlive(probe.processPattern);
+    processAlive = proc.alive;
+    processCount = proc.count;
+    if (!proc.alive && probe.requireAlwaysRunning) {
+      issues.push('进程未运行');
+    }
+  }
+
+  if (probe.healthUrl && /^https?:\/\//i.test(probe.healthUrl.trim())) {
+    try {
+      const res = await fetch(probe.healthUrl.trim(), {
+        method: 'GET',
+        signal: AbortSignal.timeout(2500),
+      });
+      healthStatus = res.status;
+      healthOk = res.ok;
+      if (!res.ok) {
+        issues.push(`健康接口返回 HTTP ${res.status}`);
+      }
+    } catch (err) {
+      healthOk = false;
+      healthError = err instanceof Error ? err.message : String(err);
+      issues.push(`健康探测失败 (${healthError.slice(0, 60)})`);
+    }
+  }
+
+  if (probe.signalFilePath && probe.signalFilePath.trim()) {
+    const resolvedPath = expandHomePath(probe.signalFilePath.trim());
+    try {
+      const stat = fs.statSync(resolvedPath);
+      signalFileExists = true;
+      signalAgeMinutes = Math.max(0, Number(((checkedAt - stat.mtimeMs) / 60_000).toFixed(1)));
+      const maxAge =
+        typeof probe.maxSignalAgeMinutes === 'number' && probe.maxSignalAgeMinutes > 0
+          ? probe.maxSignalAgeMinutes
+          : 20;
+      if (signalAgeMinutes > maxAge) {
+        signalStale = true;
+        issues.push(`信号文件已 ${signalAgeMinutes} 分钟未更新（阈值 ${maxAge} 分钟）`);
+      }
+
+      const keywords = (probe.riskKeywords ?? [])
+        .map((k) => k.trim())
+        .filter((k) => k.length > 0);
+      if (keywords.length > 0 && stat.size > 0) {
+        const readLen = Math.min(8192, stat.size);
+        const fd = fs.openSync(resolvedPath, 'r');
+        try {
+          const buf = Buffer.alloc(readLen);
+          fs.readSync(fd, buf, 0, readLen, Math.max(0, stat.size - readLen));
+          const tail = buf.toString('utf8');
+          const tailUpper = tail.toUpperCase();
+          for (const kw of keywords) {
+            if (tailUpper.includes(kw.toUpperCase())) {
+              riskTriggered = true;
+              riskMatches.push(kw);
+            }
+          }
+          if (riskTriggered) {
+            issues.push(`检测到风控/异常信号：${riskMatches.join('、')}`);
+          }
+        } finally {
+          fs.closeSync(fd);
+        }
+      }
+    } catch {
+      signalFileExists = false;
+      signalStale = true;
+      issues.push('信号文件不存在或不可读');
+    }
+  }
+
+  const healthy = issues.length === 0;
+  const summary = healthy
+    ? processAlive
+      ? `${probe.serviceName} 运行正常（${processCount} 个进程）`
+      : `${probe.serviceName} 巡检正常`
+    : `${probe.serviceName} 异常：${issues.join('；')}`;
+
+  return {
+    id: probe.id,
+    serviceName: probe.serviceName,
+    checkedAt,
+    processAlive,
+    processCount,
+    healthOk,
+    healthStatus,
+    healthError,
+    signalFileExists,
+    signalAgeMinutes,
+    signalStale,
+    riskTriggered,
+    riskMatches,
+    healthy,
+    summary,
+  };
+}
+
+export async function inspectLocalClientStateWithProbes(
+  config: NodeConfig,
+  params: NodeInspectParams = {},
+): Promise<NodeInspectResult> {
+  const base = inspectLocalClientState(config, params);
+  if (!params.serviceProbes || params.serviceProbes.length === 0) {
+    return base;
+  }
+  const results = await Promise.all(
+    params.serviceProbes.slice(0, 8).map((p) => probeLocalService(p)),
+  );
+  return {
+    ...base,
+    serviceProbes: results,
   };
 }

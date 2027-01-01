@@ -27,6 +27,16 @@ import {
   type MessageAttachment,
   type MilestonePhase,
   type MilestoneRecord,
+  type NotificationAlertStateRecord,
+  type NotificationChannelKind,
+  type NotificationDeliveryState,
+  type NotificationEventType,
+  type NotificationFeedbackKind,
+  type NotificationPriority,
+  type NotificationRecord,
+  type NotificationScope,
+  type NotificationStatus,
+  type NotificationStatusItem,
   type ProjectRecord,
   type RiskLevel,
   type SecurityAuditRecord,
@@ -34,6 +44,7 @@ import {
   type TaskRecord,
   type TaskStatus,
   type ThreadMessageRecord,
+  type WatchRuleSource,
   type WebSessionInfo,
 } from '@dva/protocol';
 
@@ -292,6 +303,51 @@ export class HubDatabase {
       CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_task_id);
       CREATE INDEX IF NOT EXISTS idx_interactions_status ON interactions(status, created_at ASC);
       CREATE INDEX IF NOT EXISTS idx_milestones_task ON milestones(task_id, id ASC);
+
+      CREATE TABLE IF NOT EXISTS notifications (
+        notification_id TEXT PRIMARY KEY,
+        rule_id TEXT NOT NULL,
+        scope TEXT NOT NULL DEFAULT 'personal',
+        source TEXT NOT NULL,
+        priority TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        dedupe_key TEXT NOT NULL,
+        title TEXT NOT NULL,
+        conclusion TEXT NOT NULL,
+        body_md TEXT NOT NULL,
+        status_items_json TEXT,
+        action_url TEXT,
+        action_label TEXT,
+        target_thread_id TEXT,
+        target_task_id TEXT,
+        target_interaction_id TEXT,
+        delivered_channels_json TEXT NOT NULL DEFAULT '[]',
+        delivery_state TEXT NOT NULL DEFAULT 'delivered',
+        deferred_until INTEGER,
+        status TEXT NOT NULL DEFAULT 'unread',
+        feedback TEXT,
+        merged_count INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        read_at INTEGER
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_notifications_status_created ON notifications(status, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_notifications_dedupe_created ON notifications(dedupe_key, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_notifications_deferred ON notifications(delivery_state, deferred_until);
+
+      CREATE TABLE IF NOT EXISTS notification_alert_states (
+        dedupe_key TEXT PRIMARY KEY,
+        rule_id TEXT NOT NULL,
+        scope TEXT NOT NULL DEFAULT 'personal',
+        priority TEXT NOT NULL,
+        active INTEGER NOT NULL DEFAULT 0,
+        last_notified_at INTEGER NOT NULL DEFAULT 0,
+        last_notification_id TEXT,
+        suppressed_count INTEGER NOT NULL DEFAULT 0,
+        last_summary TEXT,
+        updated_at INTEGER NOT NULL
+      );
     `);
 
     this.ensureColumn('machines', 'custom_name', 'INTEGER NOT NULL DEFAULT 0');
@@ -1794,6 +1850,355 @@ export class HubDatabase {
       url: `/api/v1/attachments/${encodeURIComponent(attachmentId)}`,
       createdAt: Number(row.created_at || Date.now()),
       storagePath: String(row.storage_path || ''),
+    };
+  }
+
+  // ==========================================================================
+  // Proactive Notifications & Alert State Machine Persistence
+  // ==========================================================================
+
+  createNotification(input: {
+    notificationId?: string;
+    ruleId: string;
+    scope: NotificationScope;
+    source: WatchRuleSource;
+    priority: NotificationPriority;
+    eventType: NotificationEventType;
+    dedupeKey: string;
+    title: string;
+    conclusion: string;
+    bodyMd: string;
+    statusItems?: NotificationStatusItem[];
+    actionUrl?: string | null;
+    actionLabel?: string | null;
+    targetThreadId?: string | null;
+    targetTaskId?: string | null;
+    targetInteractionId?: string | null;
+    deliveredChannels?: NotificationChannelKind[];
+    deliveryState?: NotificationDeliveryState;
+    deferredUntil?: number | null;
+    status?: NotificationStatus;
+    createdAt?: number;
+  }): NotificationRecord {
+    const now = input.createdAt ?? Date.now();
+    const notificationId = input.notificationId || `notif_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+    this.db
+      .prepare(
+        `INSERT INTO notifications (
+           notification_id, rule_id, scope, source, priority, event_type, dedupe_key,
+           title, conclusion, body_md, status_items_json, action_url, action_label,
+           target_thread_id, target_task_id, target_interaction_id,
+           delivered_channels_json, delivery_state, deferred_until, status,
+           feedback, merged_count, created_at, updated_at, read_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?, NULL)`,
+      )
+      .run(
+        notificationId,
+        input.ruleId,
+        input.scope,
+        input.source,
+        input.priority,
+        input.eventType,
+        input.dedupeKey,
+        input.title,
+        input.conclusion,
+        input.bodyMd,
+        JSON.stringify(input.statusItems ?? []),
+        input.actionUrl ?? null,
+        input.actionLabel ?? null,
+        input.targetThreadId ?? null,
+        input.targetTaskId ?? null,
+        input.targetInteractionId ?? null,
+        JSON.stringify(input.deliveredChannels ?? []),
+        input.deliveryState ?? 'delivered',
+        input.deferredUntil ?? null,
+        input.status ?? 'unread',
+        now,
+        now,
+      );
+    return this.getNotification(notificationId)!;
+  }
+
+  getNotification(notificationId: string): NotificationRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM notifications WHERE notification_id = ?')
+      .get(notificationId) as Record<string, unknown> | undefined;
+    return row ? this.mapNotification(row) : null;
+  }
+
+  listNotifications(opts: {
+    status?: 'all' | NotificationStatus;
+    priority?: 'all' | NotificationPriority;
+    scope?: 'all' | NotificationScope;
+    sinceMs?: number;
+    limit?: number;
+  } = {}): NotificationRecord[] {
+    const where: string[] = [];
+    const args: Array<string | number> = [];
+    if (opts.status && opts.status !== 'all') {
+      where.push('status = ?');
+      args.push(opts.status);
+    }
+    if (opts.priority && opts.priority !== 'all') {
+      where.push('priority = ?');
+      args.push(opts.priority);
+    }
+    if (opts.scope && opts.scope !== 'all') {
+      where.push('scope = ?');
+      args.push(opts.scope);
+    }
+    if (typeof opts.sinceMs === 'number' && Number.isFinite(opts.sinceMs)) {
+      where.push('created_at >= ?');
+      args.push(opts.sinceMs);
+    }
+    const limit = Math.max(1, Math.min(200, opts.limit ?? 60));
+    args.push(limit);
+    const clause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(`SELECT * FROM notifications ${clause} ORDER BY updated_at DESC, created_at DESC LIMIT ?`)
+      .all(...args) as Record<string, unknown>[];
+    return rows.map((r) => this.mapNotification(r));
+  }
+
+  getUnreadNotificationCounts(scope?: NotificationScope): {
+    unreadCount: number;
+    p0UnreadCount: number;
+  } {
+    const row = (
+      scope
+        ? this.db
+            .prepare(
+              `SELECT
+                 COUNT(*) AS total,
+                 SUM(CASE WHEN priority = 'P0' THEN 1 ELSE 0 END) AS p0
+               FROM notifications
+               WHERE status = 'unread' AND scope = ?`,
+            )
+            .get(scope)
+        : this.db
+            .prepare(
+              `SELECT
+                 COUNT(*) AS total,
+                 SUM(CASE WHEN priority = 'P0' THEN 1 ELSE 0 END) AS p0
+               FROM notifications
+               WHERE status = 'unread'`,
+            )
+            .get()
+    ) as { total?: number; p0?: number } | undefined;
+    return {
+      unreadCount: Number(row?.total ?? 0),
+      p0UnreadCount: Number(row?.p0 ?? 0),
+    };
+  }
+
+  findRecentNotificationByDedupeKey(dedupeKey: string, sinceMs: number): NotificationRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM notifications
+         WHERE dedupe_key = ? AND created_at >= ?
+         ORDER BY updated_at DESC LIMIT 1`,
+      )
+      .get(dedupeKey, sinceMs) as Record<string, unknown> | undefined;
+    return row ? this.mapNotification(row) : null;
+  }
+
+  updateNotification(
+    notificationId: string,
+    patch: {
+      title?: string;
+      conclusion?: string;
+      bodyMd?: string;
+      statusItems?: NotificationStatusItem[];
+      deliveredChannels?: NotificationChannelKind[];
+      deliveryState?: NotificationDeliveryState;
+      deferredUntil?: number | null;
+      status?: NotificationStatus;
+      feedback?: NotificationFeedbackKind | null;
+      mergedCount?: number;
+      readAt?: number | null;
+      updatedAt?: number;
+    },
+  ): NotificationRecord | null {
+    const existing = this.getNotification(notificationId);
+    if (!existing) return null;
+    const now = patch.updatedAt ?? Date.now();
+    this.db
+      .prepare(
+        `UPDATE notifications
+         SET title = ?,
+             conclusion = ?,
+             body_md = ?,
+             status_items_json = ?,
+             delivered_channels_json = ?,
+             delivery_state = ?,
+             deferred_until = ?,
+             status = ?,
+             feedback = ?,
+             merged_count = ?,
+             read_at = ?,
+             updated_at = ?
+         WHERE notification_id = ?`,
+      )
+      .run(
+        patch.title ?? existing.title,
+        patch.conclusion ?? existing.conclusion,
+        patch.bodyMd ?? existing.bodyMd,
+        JSON.stringify(patch.statusItems ?? existing.statusItems),
+        JSON.stringify(patch.deliveredChannels ?? existing.deliveredChannels),
+        patch.deliveryState ?? existing.deliveryState,
+        patch.deferredUntil !== undefined ? patch.deferredUntil : existing.deferredUntil,
+        patch.status ?? existing.status,
+        patch.feedback !== undefined ? patch.feedback : existing.feedback,
+        patch.mergedCount ?? existing.mergedCount,
+        patch.readAt !== undefined ? patch.readAt : existing.readAt,
+        now,
+        notificationId,
+      );
+    return this.getNotification(notificationId);
+  }
+
+  markNotificationRead(notificationId: string): NotificationRecord | null {
+    const existing = this.getNotification(notificationId);
+    if (!existing) return null;
+    if (existing.status === 'read') return existing;
+    const now = Date.now();
+    this.db
+      .prepare('UPDATE notifications SET status = ?, read_at = ? WHERE notification_id = ?')
+      .run('read', now, notificationId);
+    return this.getNotification(notificationId);
+  }
+
+  markAllNotificationsRead(scope?: NotificationScope): number {
+    const now = Date.now();
+    const res = scope
+      ? this.db
+          .prepare('UPDATE notifications SET status = ?, read_at = ? WHERE status = ? AND scope = ?')
+          .run('read', now, 'unread', scope)
+      : this.db
+          .prepare('UPDATE notifications SET status = ?, read_at = ? WHERE status = ?')
+          .run('read', now, 'unread');
+    return Number(res.changes);
+  }
+
+  listDueDeferredNotifications(nowMs: number): NotificationRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM notifications
+         WHERE delivery_state = 'deferred_quiet' AND deferred_until IS NOT NULL AND deferred_until <= ?
+         ORDER BY created_at ASC`,
+      )
+      .all(nowMs) as Record<string, unknown>[];
+    return rows.map((r) => this.mapNotification(r));
+  }
+
+  getNotificationAlertState(dedupeKey: string): NotificationAlertStateRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM notification_alert_states WHERE dedupe_key = ?')
+      .get(dedupeKey) as Record<string, unknown> | undefined;
+    return row ? this.mapNotificationAlertState(row) : null;
+  }
+
+  upsertNotificationAlertState(state: {
+    dedupeKey: string;
+    ruleId: string;
+    scope: NotificationScope;
+    priority: NotificationPriority;
+    active: boolean;
+    lastNotifiedAt: number;
+    lastNotificationId: string | null;
+    suppressedCount: number;
+    lastSummary: string | null;
+    updatedAt?: number;
+  }): NotificationAlertStateRecord {
+    const now = state.updatedAt ?? Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO notification_alert_states (
+           dedupe_key, rule_id, scope, priority, active,
+           last_notified_at, last_notification_id, suppressed_count, last_summary, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(dedupe_key) DO UPDATE SET
+           rule_id = excluded.rule_id,
+           scope = excluded.scope,
+           priority = excluded.priority,
+           active = excluded.active,
+           last_notified_at = excluded.last_notified_at,
+           last_notification_id = excluded.last_notification_id,
+           suppressed_count = excluded.suppressed_count,
+           last_summary = excluded.last_summary,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        state.dedupeKey,
+        state.ruleId,
+        state.scope,
+        state.priority,
+        state.active ? 1 : 0,
+        state.lastNotifiedAt,
+        state.lastNotificationId,
+        state.suppressedCount,
+        state.lastSummary,
+        now,
+      );
+    return this.getNotificationAlertState(state.dedupeKey)!;
+  }
+
+  private mapNotification(row: Record<string, unknown>): NotificationRecord {
+    let statusItems: NotificationStatusItem[] = [];
+    let deliveredChannels: NotificationChannelKind[] = [];
+    try {
+      const parsed = JSON.parse(String(row.status_items_json || '[]'));
+      if (Array.isArray(parsed)) statusItems = parsed as NotificationStatusItem[];
+    } catch {
+      statusItems = [];
+    }
+    try {
+      const parsed = JSON.parse(String(row.delivered_channels_json || '[]'));
+      if (Array.isArray(parsed)) deliveredChannels = parsed as NotificationChannelKind[];
+    } catch {
+      deliveredChannels = [];
+    }
+    return {
+      notificationId: String(row.notification_id),
+      ruleId: String(row.rule_id),
+      scope: (row.scope === 'work' ? 'work' : 'personal') as NotificationScope,
+      source: String(row.source || 'custom') as WatchRuleSource,
+      priority: (row.priority === 'P0' || row.priority === 'P1' ? row.priority : 'P2') as NotificationPriority,
+      eventType: String(row.event_type || 'alert') as NotificationEventType,
+      dedupeKey: String(row.dedupe_key),
+      title: String(row.title),
+      conclusion: String(row.conclusion),
+      bodyMd: String(row.body_md || ''),
+      statusItems,
+      actionUrl: row.action_url ? String(row.action_url) : null,
+      actionLabel: row.action_label ? String(row.action_label) : null,
+      targetThreadId: row.target_thread_id ? String(row.target_thread_id) : null,
+      targetTaskId: row.target_task_id ? String(row.target_task_id) : null,
+      targetInteractionId: row.target_interaction_id ? String(row.target_interaction_id) : null,
+      deliveredChannels,
+      deliveryState: String(row.delivery_state || 'delivered') as NotificationDeliveryState,
+      deferredUntil: row.deferred_until !== null && row.deferred_until !== undefined ? Number(row.deferred_until) : null,
+      status: String(row.status || 'unread') as NotificationStatus,
+      feedback: row.feedback ? (String(row.feedback) as NotificationFeedbackKind) : null,
+      mergedCount: Number(row.merged_count || 1),
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+      readAt: row.read_at !== null && row.read_at !== undefined ? Number(row.read_at) : null,
+    };
+  }
+
+  private mapNotificationAlertState(row: Record<string, unknown>): NotificationAlertStateRecord {
+    return {
+      dedupeKey: String(row.dedupe_key),
+      ruleId: String(row.rule_id),
+      scope: (row.scope === 'work' ? 'work' : 'personal') as NotificationScope,
+      priority: (row.priority === 'P0' || row.priority === 'P1' ? row.priority : 'P2') as NotificationPriority,
+      active: Number(row.active) === 1,
+      lastNotifiedAt: Number(row.last_notified_at || 0),
+      lastNotificationId: row.last_notification_id ? String(row.last_notification_id) : null,
+      suppressedCount: Number(row.suppressed_count || 0),
+      lastSummary: row.last_summary ? String(row.last_summary) : null,
+      updatedAt: Number(row.updated_at || 0),
     };
   }
 }
