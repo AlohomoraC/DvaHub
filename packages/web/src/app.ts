@@ -302,6 +302,7 @@ interface ProactiveNotificationSettingsData {
   activeScopes: Array<'personal' | 'work'>;
   quietHours: { enabled: boolean; start: string; end: string; timezone: string };
   dailyDigest: { enabled: boolean; time: string };
+  readCooldownSec?: number;
   emailChannel: {
     enabled: boolean;
     useSecuritySmtp: boolean;
@@ -6699,6 +6700,18 @@ function renderNotificationsSettingsView(): void {
   if (digestEnabledEl) digestEnabledEl.checked = cfg.dailyDigest.enabled;
   const digestTimeEl = document.getElementById('notif-digest-time') as HTMLInputElement | null;
   if (digestTimeEl) digestTimeEl.value = cfg.dailyDigest.time || '22:00';
+  const readCooldownEl = document.getElementById('notif-read-cooldown-sec') as HTMLSelectElement | null;
+  if (readCooldownEl) {
+    const sec = String(cfg.readCooldownSec || 21600);
+    if (!Array.from(readCooldownEl.options).some((opt) => opt.value === sec)) {
+      const opt = document.createElement('option');
+      opt.value = sec;
+      const hrs = Math.round((Number(sec) / 3600) * 10) / 10;
+      opt.textContent = hrs >= 1 ? `${hrs} 小时` : `${Math.round(Number(sec) / 60)} 分钟`;
+      readCooldownEl.appendChild(opt);
+    }
+    readCooldownEl.value = sec;
+  }
 
   const emailEnabledEl = document.getElementById('notif-email-enabled') as HTMLInputElement | null;
   if (emailEnabledEl) emailEnabledEl.checked = cfg.emailChannel.enabled;
@@ -6863,6 +6876,8 @@ function collectNotifSettingsPayload() {
       enabled: Boolean((document.getElementById('notif-digest-enabled') as HTMLInputElement)?.checked),
       time: (document.getElementById('notif-digest-time') as HTMLInputElement)?.value || '22:00',
     },
+    readCooldownSec:
+      Number((document.getElementById('notif-read-cooldown-sec') as HTMLSelectElement)?.value) || 21600,
     emailChannel: {
       enabled: Boolean((document.getElementById('notif-email-enabled') as HTMLInputElement)?.checked),
       useSecuritySmtp: Boolean(

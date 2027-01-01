@@ -178,7 +178,32 @@ export function computeNextQuietHoursEndMs(nowMs: number, quietHours: QuietHours
 export function extractDedupePrefix(dedupeKey: string): string {
   const parts = dedupeKey.split(':').filter(Boolean);
   if (parts.length <= 2) return dedupeKey;
+  // Preserve per-driver granularity so muting one driver (e.g. claude) never mutes codex/antigravity.
+  if (parts[0] === 'node_health' && parts[1] === 'driver' && parts.length >= 4) {
+    return parts.slice(0, 4).join(':');
+  }
   return parts.slice(0, 2).join(':');
+}
+
+export function normalizeReadCooldownSec(raw: unknown, fallback: number = 21_600): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return fallback;
+  return Math.max(1800, Math.min(604_800, Math.round(num)));
+}
+
+export function computeEffectiveAlertCooldownMs(params: {
+  baseCooldownMs: number;
+  readCooldownMs: number;
+  acknowledged: boolean;
+  ackNotifyCount: number;
+}): number {
+  if (!params.acknowledged) {
+    return params.baseCooldownMs;
+  }
+  const baseReadMs = Math.max(params.baseCooldownMs, params.readCooldownMs);
+  const step = Math.max(0, Math.min(2, Math.floor(params.ackNotifyCount)));
+  const maxMs = Math.max(24 * 3600 * 1000, baseReadMs);
+  return Math.min(baseReadMs * Math.pow(2, step), maxMs);
 }
 
 function elevatePriority(priority: NotificationPriority): NotificationPriority {
@@ -300,6 +325,7 @@ export class ProactiveNotificationEngine {
         enabled: saved.dailyDigest?.enabled ?? defaults.dailyDigest.enabled,
         time: normalizeClockString(saved.dailyDigest?.time, defaults.dailyDigest.time),
       },
+      readCooldownSec: normalizeReadCooldownSec(saved.readCooldownSec, defaults.readCooldownSec),
       emailChannel: {
         enabled: saved.emailChannel?.enabled ?? defaults.emailChannel.enabled,
         useSecuritySmtp: saved.emailChannel?.useSecuritySmtp ?? defaults.emailChannel.useSecuritySmtp,
@@ -455,6 +481,7 @@ export class ProactiveNotificationEngine {
     activeScopes?: NotificationScope[];
     quietHours?: Partial<QuietHoursConfig>;
     dailyDigest?: { enabled?: boolean; time?: string };
+    readCooldownSec?: number;
     emailChannel?: {
       enabled?: boolean;
       useSecuritySmtp?: boolean;
@@ -578,6 +605,10 @@ export class ProactiveNotificationEngine {
         enabled: nextDailyEnabled,
         time: nextDailyTime,
       },
+      readCooldownSec:
+        patch.readCooldownSec !== undefined
+          ? normalizeReadCooldownSec(patch.readCooldownSec, current.readCooldownSec)
+          : current.readCooldownSec,
       emailChannel: {
         enabled: patch.emailChannel?.enabled ?? current.emailChannel.enabled,
         useSecuritySmtp:
@@ -607,6 +638,14 @@ export class ProactiveNotificationEngine {
     this.deps.db.setSetting('proactive_notifications', updated);
     this.deps.broadcast({ type: 'config.updated' });
     return updated;
+  }
+
+  markNotificationRead(notificationId: string): NotificationRecord | null {
+    return this.deps.db.markNotificationRead(notificationId, this.now());
+  }
+
+  markAllNotificationsRead(scope?: NotificationScope): number {
+    return this.deps.db.markAllNotificationsRead(scope, this.now());
   }
 
   // ==========================================================================
@@ -665,6 +704,8 @@ export class ProactiveNotificationEngine {
 
     const cooldownSec = input.cooldownSec ?? rule?.cooldownSec ?? 1800;
     const cooldownMs = Math.max(60, cooldownSec) * 1000;
+    const readCooldownSec = normalizeReadCooldownSec(settings.readCooldownSec, 21_600);
+    const readCooldownMs = readCooldownSec * 1000;
     const targetChannels: NotificationChannelKind[] =
       input.channels ?? rule?.channels ?? ['in_app', 'email'];
     const quietNow = isWithinQuietHours(nowMs, settings.quietHours);
@@ -713,45 +754,134 @@ export class ProactiveNotificationEngine {
     }
 
     // ------------------------------------------------------------------------
-    // P0: Emergency Alerts — immediate push penetrating quiet hours, 30m cooldown
+    // P0 / P1 Ongoing Alerts — unread uses base cooldown (P0 penetrates quiet hours);
+    // once read/acknowledged, switches to extended exponential backoff (readCooldownSec
+    // -> 2x -> 4x, capped at 24h) and respects quiet hours until recovery resets state.
     // ------------------------------------------------------------------------
-    if (priority === 'P0' && eventType === 'alert') {
+    if ((priority === 'P0' || priority === 'P1') && eventType === 'alert') {
       const alertState = this.deps.db.getNotificationAlertState(input.dedupeKey);
-      if (
-        alertState &&
-        alertState.active &&
-        nowMs - alertState.lastNotifiedAt < cooldownMs
-      ) {
-        this.deps.db.upsertNotificationAlertState({
-          ...alertState,
-          suppressedCount: alertState.suppressedCount + 1,
-          lastSummary: input.conclusion,
-          updatedAt: nowMs,
+      const prevNotif = alertState?.lastNotificationId
+        ? this.deps.db.getNotification(alertState.lastNotificationId)
+        : this.deps.db.findLatestNotificationByDedupeKey(input.dedupeKey);
+
+      let derivedAckAt: number | null = null;
+      let isAcknowledged = false;
+      if (alertState?.active) {
+        derivedAckAt =
+          alertState.acknowledgedAt ??
+          (prevNotif && (prevNotif.status === 'read' || prevNotif.readAt !== null)
+            ? prevNotif.readAt ?? prevNotif.updatedAt
+            : null);
+        isAcknowledged = derivedAckAt !== null;
+
+        const effectiveCooldownMs = computeEffectiveAlertCooldownMs({
+          baseCooldownMs: cooldownMs,
+          readCooldownMs,
+          acknowledged: isAcknowledged,
+          ackNotifyCount: alertState.ackNotifyCount,
         });
-        if (alertState.lastNotificationId) {
-          const prevNotif = this.deps.db.getNotification(alertState.lastNotificationId);
+        const lastTouchMs = isAcknowledged
+          ? Math.max(alertState.lastNotifiedAt, derivedAckAt!)
+          : alertState.lastNotifiedAt;
+
+        if (nowMs - lastTouchMs < effectiveCooldownMs) {
+          this.deps.db.upsertNotificationAlertState({
+            ...alertState,
+            suppressedCount: alertState.suppressedCount + 1,
+            lastSummary: input.conclusion,
+            acknowledgedAt: derivedAckAt,
+            updatedAt: nowMs,
+          });
           if (prevNotif) {
             this.deps.db.updateNotification(prevNotif.notificationId, {
               mergedCount: prevNotif.mergedCount + 1,
-              updatedAt: nowMs,
+              updatedAt: isAcknowledged ? prevNotif.updatedAt : nowMs,
             });
           }
+          return {
+            accepted: false,
+            reason: isAcknowledged
+              ? 'read_cooldown_active'
+              : priority === 'P0'
+                ? 'p0_cooldown_active'
+                : 'p1_cooldown_active',
+            notification: prevNotif ? this.deps.db.getNotification(prevNotif.notificationId) : null,
+            merged: true,
+          };
         }
-        return {
-          accepted: false,
-          reason: 'p0_cooldown_active',
-          notification: alertState.lastNotificationId
-            ? this.deps.db.getNotification(alertState.lastNotificationId)
-            : null,
-          merged: true,
-        };
+
+        // Already-read ongoing alerts must not wake the user during quiet hours.
+        if (isAcknowledged && quietNow && !input.bypassQuietHours) {
+          this.deps.db.upsertNotificationAlertState({
+            ...alertState,
+            suppressedCount: alertState.suppressedCount + 1,
+            lastSummary: input.conclusion,
+            acknowledgedAt: derivedAckAt,
+            updatedAt: nowMs,
+          });
+          return {
+            accepted: false,
+            reason: 'read_quiet_hours_suppressed',
+            notification: prevNotif,
+            merged: true,
+          };
+        }
+      }
+
+      const nextAckAt = alertState?.active ? derivedAckAt : null;
+      const nextAckNotifyCount = alertState?.active && isAcknowledged ? alertState.ackNotifyCount + 1 : 0;
+
+      // Unread P1 alert during quiet hours defers external channels until quiet hours end
+      if (priority === 'P1' && quietNow && !input.bypassQuietHours) {
+        const deferredUntil = computeNextQuietHoursEndMs(nowMs, settings.quietHours);
+        const deferredNotif = this.deps.db.createNotification({
+          ruleId: input.ruleId,
+          scope,
+          source: input.source,
+          priority: 'P1',
+          eventType: 'alert',
+          dedupeKey: input.dedupeKey,
+          title: input.title,
+          conclusion: input.conclusion,
+          bodyMd: input.bodyMd ?? '',
+          statusItems: input.statusItems ?? [],
+          actionUrl: input.actionUrl ?? null,
+          actionLabel: input.actionLabel ?? `打开 ${this.deps.getAssistantName()} 查看`,
+          targetThreadId: input.targetThreadId ?? null,
+          targetTaskId: input.targetTaskId ?? null,
+          targetInteractionId: input.targetInteractionId ?? null,
+          deliveredChannels: ['in_app'],
+          deliveryState: 'deferred_quiet',
+          deferredUntil,
+          createdAt: nowMs,
+        });
+        this.deps.db.upsertNotificationAlertState({
+          dedupeKey: input.dedupeKey,
+          ruleId: input.ruleId,
+          scope,
+          priority: 'P1',
+          active: true,
+          lastNotifiedAt: nowMs,
+          lastNotificationId: deferredNotif.notificationId,
+          suppressedCount: 0,
+          lastSummary: input.conclusion,
+          acknowledgedAt: nextAckAt,
+          ackNotifyCount: nextAckNotifyCount,
+          updatedAt: nowMs,
+        });
+        const unreadCount = this.deps.db.getUnreadNotificationCounts().unreadCount;
+        const inApp = this.channels.get('in_app');
+        if (inApp) {
+          await inApp.deliver(deferredNotif, this.buildDeliveryContext(settings, unreadCount));
+        }
+        return { accepted: true, deferred: true, notification: deferredNotif };
       }
 
       const created = this.deps.db.createNotification({
         ruleId: input.ruleId,
         scope,
         source: input.source,
-        priority: 'P0',
+        priority,
         eventType: 'alert',
         dedupeKey: input.dedupeKey,
         title: input.title,
@@ -772,12 +902,14 @@ export class ProactiveNotificationEngine {
         dedupeKey: input.dedupeKey,
         ruleId: input.ruleId,
         scope,
-        priority: 'P0',
+        priority,
         active: true,
         lastNotifiedAt: nowMs,
         lastNotificationId: created.notificationId,
         suppressedCount: 0,
         lastSummary: input.conclusion,
+        acknowledgedAt: nextAckAt,
+        ackNotifyCount: nextAckNotifyCount,
         updatedAt: nowMs,
       });
 
@@ -785,32 +917,51 @@ export class ProactiveNotificationEngine {
     }
 
     // ------------------------------------------------------------------------
-    // P1: Important Progress — 30m cooldown coalescing + Quiet Hours deferral
+    // P1: Important Progress — 30m cooldown coalescing, post-read throttle & Quiet Hours deferral
     // ------------------------------------------------------------------------
     if (priority === 'P1' && eventType !== 'recovery' && eventType !== 'digest' && eventType !== 'test') {
+      const lookbackMs = Math.max(cooldownMs, readCooldownMs);
       const existingRecent = this.deps.db.findRecentNotificationByDedupeKey(
         input.dedupeKey,
-        nowMs - cooldownMs,
+        nowMs - lookbackMs,
       );
       if (existingRecent && existingRecent.eventType === eventType) {
-        const merged = this.deps.db.updateNotification(existingRecent.notificationId, {
-          title: input.title,
-          conclusion: input.conclusion,
-          bodyMd: input.bodyMd ?? existingRecent.bodyMd,
-          statusItems: input.statusItems ?? existingRecent.statusItems,
-          mergedCount: existingRecent.mergedCount + 1,
-          status: 'unread',
-          readAt: null,
-          updatedAt: nowMs,
-        })!;
-        const unreadCount = this.deps.db.getUnreadNotificationCounts().unreadCount;
-        const inApp = this.channels.get('in_app');
-        if (inApp) {
-          await inApp.deliver(merged, this.buildDeliveryContext(settings, unreadCount), {
-            isUpdate: true,
-          });
+        const alreadyRead = existingRecent.status === 'read' || existingRecent.readAt !== null;
+        if (alreadyRead) {
+          const anchorMs = Math.max(existingRecent.readAt ?? 0, existingRecent.updatedAt);
+          if (nowMs - anchorMs < readCooldownMs) {
+            const merged = this.deps.db.updateNotification(existingRecent.notificationId, {
+              title: input.title,
+              conclusion: input.conclusion,
+              bodyMd: input.bodyMd ?? existingRecent.bodyMd,
+              statusItems: input.statusItems ?? existingRecent.statusItems,
+              mergedCount: existingRecent.mergedCount + 1,
+              status: existingRecent.status,
+              readAt: existingRecent.readAt,
+              updatedAt: existingRecent.updatedAt,
+            })!;
+            return { accepted: false, reason: 'read_cooldown_active', merged: true, notification: merged };
+          }
+        } else if (nowMs - existingRecent.createdAt < cooldownMs) {
+          const merged = this.deps.db.updateNotification(existingRecent.notificationId, {
+            title: input.title,
+            conclusion: input.conclusion,
+            bodyMd: input.bodyMd ?? existingRecent.bodyMd,
+            statusItems: input.statusItems ?? existingRecent.statusItems,
+            mergedCount: existingRecent.mergedCount + 1,
+            status: 'unread',
+            readAt: null,
+            updatedAt: nowMs,
+          })!;
+          const unreadCount = this.deps.db.getUnreadNotificationCounts().unreadCount;
+          const inApp = this.channels.get('in_app');
+          if (inApp) {
+            await inApp.deliver(merged, this.buildDeliveryContext(settings, unreadCount), {
+              isUpdate: true,
+            });
+          }
+          return { accepted: true, merged: true, notification: merged };
         }
-        return { accepted: true, merged: true, notification: merged };
       }
 
       if (quietNow && !input.bypassQuietHours) {
@@ -938,6 +1089,8 @@ export class ProactiveNotificationEngine {
       active: false,
       suppressedCount: 0,
       lastSummary: recovery.conclusion,
+      acknowledgedAt: null,
+      ackNotifyCount: 0,
       updatedAt: nowMs,
     });
 
@@ -971,6 +1124,15 @@ export class ProactiveNotificationEngine {
     const due = this.deps.db.listDueDeferredNotifications(nowMs);
     let flushed = 0;
     for (const notif of due) {
+      // Skip external push if the user already read the deferred notification in-app.
+      if (notif.status === 'read' || notif.readAt !== null) {
+        this.deps.db.updateNotification(notif.notificationId, {
+          deliveryState: 'delivered',
+          deferredUntil: null,
+          updatedAt: notif.updatedAt,
+        });
+        continue;
+      }
       const rule = settings.rules.find((r) => r.id === notif.ruleId);
       const extChannels = (rule?.channels ?? ['in_app', 'email']).filter((c) => c !== 'in_app');
       const delivered = new Set<NotificationChannelKind>(notif.deliveredChannels);
@@ -1452,6 +1614,8 @@ export class ProactiveNotificationEngine {
                   lastNotificationId: existingState.lastNotificationId,
                   suppressedCount: existingState.suppressedCount,
                   lastSummary: '已结束或由同项目新会话接管',
+                  acknowledgedAt: null,
+                  ackNotifyCount: 0,
                   updatedAt: nowMs,
                 });
               }

@@ -558,6 +558,15 @@
                 <label for="notif-digest-time">每日简报时间
                   <input type="time" id="notif-digest-time" value="22:00">
                 </label>
+                <label class="span-2" for="notif-read-cooldown-sec">已读降频间隔
+                  <select id="notif-read-cooldown-sec">
+                    <option value="7200">2 小时</option>
+                    <option value="14400">4 小时</option>
+                    <option value="21600" selected>6 小时</option>
+                    <option value="43200">12 小时</option>
+                    <option value="86400">24 小时</option>
+                  </select>
+                </label>
               </div>
             </div>
 

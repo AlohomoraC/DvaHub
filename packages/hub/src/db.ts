@@ -346,9 +346,14 @@ export class HubDatabase {
         last_notification_id TEXT,
         suppressed_count INTEGER NOT NULL DEFAULT 0,
         last_summary TEXT,
+        acknowledged_at INTEGER,
+        ack_notify_count INTEGER NOT NULL DEFAULT 0,
         updated_at INTEGER NOT NULL
       );
     `);
+
+    this.ensureColumn('notification_alert_states', 'acknowledged_at', 'INTEGER');
+    this.ensureColumn('notification_alert_states', 'ack_notify_count', 'INTEGER NOT NULL DEFAULT 0');
 
     this.ensureColumn('machines', 'custom_name', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('machines', 'data_compliance', 'INTEGER NOT NULL DEFAULT 0');
@@ -2002,6 +2007,17 @@ export class HubDatabase {
     return row ? this.mapNotification(row) : null;
   }
 
+  findLatestNotificationByDedupeKey(dedupeKey: string): NotificationRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM notifications
+         WHERE dedupe_key = ?
+         ORDER BY created_at DESC, updated_at DESC LIMIT 1`,
+      )
+      .get(dedupeKey) as Record<string, unknown> | undefined;
+    return row ? this.mapNotification(row) : null;
+  }
+
   updateNotification(
     notificationId: string,
     patch: {
@@ -2057,19 +2073,65 @@ export class HubDatabase {
     return this.getNotification(notificationId);
   }
 
-  markNotificationRead(notificationId: string): NotificationRecord | null {
+  markNotificationRead(notificationId: string, nowMs?: number): NotificationRecord | null {
     const existing = this.getNotification(notificationId);
     if (!existing) return null;
-    if (existing.status === 'read') return existing;
-    const now = Date.now();
+    const now = nowMs ?? Date.now();
+    if (existing.status !== 'read') {
+      this.db
+        .prepare('UPDATE notifications SET status = ?, read_at = ? WHERE notification_id = ?')
+        .run('read', now, notificationId);
+    }
+    const ackAt = existing.readAt ?? now;
     this.db
-      .prepare('UPDATE notifications SET status = ?, read_at = ? WHERE notification_id = ?')
-      .run('read', now, notificationId);
+      .prepare(
+        `UPDATE notification_alert_states
+         SET acknowledged_at = CASE
+           WHEN acknowledged_at IS NULL OR acknowledged_at < ? THEN ?
+           ELSE acknowledged_at
+         END,
+         updated_at = ?
+         WHERE dedupe_key = ? AND active = 1`,
+      )
+      .run(ackAt, ackAt, now, existing.dedupeKey);
     return this.getNotification(notificationId);
   }
 
-  markAllNotificationsRead(scope?: NotificationScope): number {
-    const now = Date.now();
+  markAllNotificationsRead(scope?: NotificationScope, nowMs?: number): number {
+    const now = nowMs ?? Date.now();
+    if (scope) {
+      this.db
+        .prepare(
+          `UPDATE notification_alert_states
+           SET acknowledged_at = CASE
+             WHEN acknowledged_at IS NULL OR acknowledged_at < ? THEN ?
+             ELSE acknowledged_at
+           END,
+           updated_at = ?
+           WHERE active = 1
+             AND dedupe_key IN (
+               SELECT DISTINCT dedupe_key FROM notifications
+               WHERE status = 'unread' AND scope = ?
+             )`,
+        )
+        .run(now, now, now, scope);
+    } else {
+      this.db
+        .prepare(
+          `UPDATE notification_alert_states
+           SET acknowledged_at = CASE
+             WHEN acknowledged_at IS NULL OR acknowledged_at < ? THEN ?
+             ELSE acknowledged_at
+           END,
+           updated_at = ?
+           WHERE active = 1
+             AND dedupe_key IN (
+               SELECT DISTINCT dedupe_key FROM notifications
+               WHERE status = 'unread'
+             )`,
+        )
+        .run(now, now, now);
+    }
     const res = scope
       ? this.db
           .prepare('UPDATE notifications SET status = ?, read_at = ? WHERE status = ? AND scope = ?')
@@ -2108,6 +2170,8 @@ export class HubDatabase {
     lastNotificationId: string | null;
     suppressedCount: number;
     lastSummary: string | null;
+    acknowledgedAt?: number | null;
+    ackNotifyCount?: number;
     updatedAt?: number;
   }): NotificationAlertStateRecord {
     const now = state.updatedAt ?? Date.now();
@@ -2115,8 +2179,9 @@ export class HubDatabase {
       .prepare(
         `INSERT INTO notification_alert_states (
            dedupe_key, rule_id, scope, priority, active,
-           last_notified_at, last_notification_id, suppressed_count, last_summary, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           last_notified_at, last_notification_id, suppressed_count, last_summary,
+           acknowledged_at, ack_notify_count, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(dedupe_key) DO UPDATE SET
            rule_id = excluded.rule_id,
            scope = excluded.scope,
@@ -2126,6 +2191,8 @@ export class HubDatabase {
            last_notification_id = excluded.last_notification_id,
            suppressed_count = excluded.suppressed_count,
            last_summary = excluded.last_summary,
+           acknowledged_at = excluded.acknowledged_at,
+           ack_notify_count = excluded.ack_notify_count,
            updated_at = excluded.updated_at`,
       )
       .run(
@@ -2138,6 +2205,8 @@ export class HubDatabase {
         state.lastNotificationId,
         state.suppressedCount,
         state.lastSummary,
+        state.acknowledgedAt !== undefined ? state.acknowledgedAt : null,
+        Math.max(0, Math.round(state.ackNotifyCount ?? 0)),
         now,
       );
     return this.getNotificationAlertState(state.dedupeKey)!;
@@ -2198,6 +2267,11 @@ export class HubDatabase {
       lastNotificationId: row.last_notification_id ? String(row.last_notification_id) : null,
       suppressedCount: Number(row.suppressed_count || 0),
       lastSummary: row.last_summary ? String(row.last_summary) : null,
+      acknowledgedAt:
+        row.acknowledged_at !== null && row.acknowledged_at !== undefined
+          ? Number(row.acknowledged_at)
+          : null,
+      ackNotifyCount: Number(row.ack_notify_count || 0),
       updatedAt: Number(row.updated_at || 0),
     };
   }

@@ -3188,7 +3188,7 @@ export class DvaHubServer {
       if (method === 'POST' && pathname === '/api/v1/notifications/read-all') {
         const body = await this.readJsonBody<{ scope?: NotificationScope }>(req);
         const scope = body.scope === 'personal' || body.scope === 'work' ? body.scope : undefined;
-        this.db.markAllNotificationsRead(scope);
+        this.proactive.markAllNotificationsRead(scope);
         const counts = this.db.getUnreadNotificationCounts();
         this.broadcastEvent({
           type: 'notifications.read_all',
@@ -3215,6 +3215,7 @@ export class DvaHubServer {
           activeScopes?: NotificationScope[];
           quietHours?: { enabled?: boolean; start?: string; end?: string; timezone?: string };
           dailyDigest?: { enabled?: boolean; time?: string };
+          readCooldownSec?: number;
           emailChannel?: {
             enabled?: boolean;
             useSecuritySmtp?: boolean;
@@ -3288,7 +3289,7 @@ export class DvaHubServer {
       const notifReadMatch = pathname.match(/^\/api\/v1\/notifications\/([^/]+)\/read$/);
       if (method === 'POST' && notifReadMatch) {
         const notifId = decodeURIComponent(notifReadMatch[1]!);
-        const updated = this.db.markNotificationRead(notifId);
+        const updated = this.proactive.markNotificationRead(notifId);
         if (!updated) {
           this.sendJson(res, 404, { error: '通知不存在' });
           return;

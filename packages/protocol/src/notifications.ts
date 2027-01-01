@@ -77,6 +77,7 @@ export interface ProactiveNotificationSettings {
   activeScopes: NotificationScope[];
   quietHours: QuietHoursConfig;
   dailyDigest: DailyDigestConfig;
+  readCooldownSec: number;
   emailChannel: EmailChannelSettings;
   channels: Record<string, ExtensibleChannelConfig>;
   rules: WatchRule[];
@@ -127,6 +128,8 @@ export interface NotificationAlertStateRecord {
   lastNotificationId: string | null;
   suppressedCount: number;
   lastSummary: string | null;
+  acknowledgedAt: number | null;
+  ackNotifyCount: number;
   updatedAt: number;
 }
 
@@ -275,6 +278,7 @@ export function createDefaultProactiveSettings(): ProactiveNotificationSettings 
       enabled: true,
       time: '22:00',
     },
+    readCooldownSec: 21_600,
     emailChannel: {
       enabled: true,
       useSecuritySmtp: true,

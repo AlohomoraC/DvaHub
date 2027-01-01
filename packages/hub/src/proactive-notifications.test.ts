@@ -17,7 +17,9 @@ import {
   type NotificationChannel,
 } from './notification-channels.js';
 import {
+  computeEffectiveAlertCooldownMs,
   computeNextQuietHoursEndMs,
+  extractDedupePrefix,
   isWithinQuietHours,
   ProactiveNotificationEngine,
 } from './proactive-engine.js';
@@ -659,5 +661,222 @@ describe('D.va Proactive Perception & Notification System MVP', () => {
     assert.equal(localMails.length, 1);
     assert.equal(localMails[0]!.cfg.fromName, 'D.va');
     assert.ok(localMails[0]!.mail.subject.includes('其他项目真正在跑'));
+  });
+
+  it('reduces frequency with exponential backoff and quiet-hours gating after ongoing alerts (e.g. claude driver) are read', async () => {
+    // Verify pure backoff schedule: unread=30m, after read=6h -> 12h -> 24h cap
+    const baseMs = 30 * 60_000;
+    const readMs = 6 * 3600_000;
+    assert.equal(
+      computeEffectiveAlertCooldownMs({ baseCooldownMs: baseMs, readCooldownMs: readMs, acknowledged: false, ackNotifyCount: 0 }),
+      baseMs,
+    );
+    assert.equal(
+      computeEffectiveAlertCooldownMs({ baseCooldownMs: baseMs, readCooldownMs: readMs, acknowledged: true, ackNotifyCount: 0 }),
+      6 * 3600_000,
+    );
+    assert.equal(
+      computeEffectiveAlertCooldownMs({ baseCooldownMs: baseMs, readCooldownMs: readMs, acknowledged: true, ackNotifyCount: 1 }),
+      12 * 3600_000,
+    );
+    assert.equal(
+      computeEffectiveAlertCooldownMs({ baseCooldownMs: baseMs, readCooldownMs: readMs, acknowledged: true, ackNotifyCount: 2 }),
+      24 * 3600_000,
+    );
+
+    // Per-driver dedupe prefix isolates claude from codex
+    assert.equal(extractDedupePrefix('node_health:driver:air-mac:claude'), 'node_health:driver:air-mac:claude');
+    assert.equal(extractDedupePrefix('long_task:milestone:demo_1'), 'long_task:milestone');
+
+    // Start at 2027-01-02 09:00:00 +08:00 (01:00Z)
+    fakeNowMs = Date.parse('2027-01-02T01:00:00.000Z');
+    const emitClaudeUnhealthy = () =>
+      hub.proactive.emitSignal({
+        ruleId: 'personal_node_health',
+        source: 'node_health',
+        priority: 'P0',
+        eventType: 'alert',
+        dedupeKey: 'node_health:driver:air-mac:claude',
+        title: '驱动健康异常：Air · claude',
+        conclusion: 'Air 上的 claude 驱动当前不可用，请检查登录态或本地服务。',
+      });
+
+    // 1. Initial P0 alert fires immediately
+    const first = await emitClaudeUnhealthy();
+    assert.equal(first.accepted, true);
+    assert.equal(first.emailDelivered, true);
+    assert.equal(sentMails.length, 1);
+    const firstId = first.notification!.notificationId;
+    const firstUpdatedAt = first.notification!.updatedAt;
+
+    // 2. User marks the alert read 5 minutes later (09:05 +08:00)
+    fakeNowMs += 5 * 60_000;
+    const readRes = await fetch(`${baseUrl}/api/v1/notifications/${encodeURIComponent(firstId)}/read`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    assert.equal(readRes.status, 200);
+
+    // 3. Past normal 30m cooldown (+45m, +3h, +5h50m): suppressed cleanly with no email & stays read
+    for (const deltaMin of [45, 135, 170]) {
+      fakeNowMs += deltaMin * 60_000; // cumulative: 09:50, 12:05, 14:55 (+08:00)
+      const suppressed = await emitClaudeUnhealthy();
+      assert.equal(suppressed.accepted, false);
+      assert.equal(suppressed.reason, 'read_cooldown_active');
+      assert.equal(sentMails.length, 1);
+      const reloaded = hub.db.getNotification(firstId)!;
+      assert.equal(reloaded.status, 'read');
+      assert.equal(reloaded.updatedAt, firstUpdatedAt, 'Suppressed read alert must not jump to top of list');
+    }
+
+    // 4. After 6h from read (15:10 +08:00, daytime): sends 1 reminder and backs off to 12h
+    fakeNowMs = Date.parse('2027-01-02T07:10:00.000Z'); // 15:10 +08:00
+    const second = await emitClaudeUnhealthy();
+    assert.equal(second.accepted, true);
+    assert.equal(second.emailDelivered, true);
+    assert.equal(sentMails.length, 2);
+    assert.equal(hub.db.getNotificationAlertState('node_health:driver:air-mac:claude')?.ackNotifyCount, 1);
+
+    // 5. Even without clicking read on reminder #2, next backoff is 12h AND respects quiet hours!
+    // At 15:10 + 12h = 03:10 +08:00 next morning (inside quiet hours 23:00-08:00): MUST NOT wake user
+    fakeNowMs = Date.parse('2027-01-02T19:15:00.000Z'); // 2027-01-03 03:15 +08:00
+    const nightSuppressed = await emitClaudeUnhealthy();
+    assert.equal(nightSuppressed.accepted, false);
+    assert.equal(nightSuppressed.reason, 'read_quiet_hours_suppressed');
+    assert.equal(sentMails.length, 2);
+
+    // 6. After quiet hours end (08:05 +08:00): sends daytime reminder #3, ackNotifyCount -> 2 (24h cap)
+    fakeNowMs = Date.parse('2027-01-03T00:05:00.000Z'); // 2027-01-03 08:05 +08:00
+    const third = await emitClaudeUnhealthy();
+    assert.equal(third.accepted, true);
+    assert.equal(third.emailDelivered, true);
+    assert.equal(sentMails.length, 3);
+    assert.equal(hub.db.getNotificationAlertState('node_health:driver:air-mac:claude')?.ackNotifyCount, 2);
+
+    // 18h later (still < 24h cap): suppressed
+    fakeNowMs += 18 * 3600_000; // 2027-01-04 02:05 +08:00
+    const capSuppressed = await emitClaudeUnhealthy();
+    assert.equal(capSuppressed.accepted, false);
+    assert.equal(capSuppressed.reason, 'read_cooldown_active');
+    assert.equal(sentMails.length, 3);
+
+    // 7. Recovery resets acknowledged state so a brand-new future outage alerts immediately
+    fakeNowMs = Date.parse('2027-01-04T02:00:00.000Z'); // 10:00 +08:00
+    const recovered = await hub.proactive.resolveSignal('node_health:driver:air-mac:claude', {
+      title: '驱动已恢复：Air · claude',
+      conclusion: 'Air 上的 claude 驱动已恢复健康。',
+      source: 'node_health',
+    });
+    assert.equal(recovered.accepted, true);
+    assert.equal(sentMails.length, 4);
+    const clearedState = hub.db.getNotificationAlertState('node_health:driver:air-mac:claude');
+    assert.equal(clearedState?.active, false);
+    assert.equal(clearedState?.acknowledgedAt, null);
+    assert.equal(clearedState?.ackNotifyCount, 0);
+
+    fakeNowMs += 10 * 60_000;
+    const freshOutage = await emitClaudeUnhealthy();
+    assert.equal(freshOutage.accepted, true);
+    assert.equal(freshOutage.emailDelivered, true);
+    assert.equal(sentMails.length, 5);
+  });
+
+  it('keeps read P1 alerts/progress read, skips email flush for read deferred items, and persists custom readCooldownSec', async () => {
+    // 1. Custom readCooldownSec (4 hours) persists via settings API
+    const updRes = await fetch(`${baseUrl}/api/v1/notifications/settings`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ readCooldownSec: 14_400 }),
+    });
+    assert.equal(updRes.status, 200);
+    assert.equal(hub.proactive.getSettings().readCooldownSec, 14_400);
+
+    // 2. P1 quota alert: once read via read-all, next 60s poll does NOT flip back to unread or re-email
+    fakeNowMs = Date.parse('2027-01-02T06:00:00.000Z'); // 14:00 +08:00
+    const quota1 = await hub.proactive.emitSignal({
+      ruleId: 'personal_node_health',
+      source: 'node_health',
+      priority: 'P1',
+      eventType: 'alert',
+      dedupeKey: 'node_health:quota:claude',
+      title: '模型额度预警：Claude 剩余 12%',
+      conclusion: 'Claude 剩余额度仅 12%。',
+    });
+    assert.equal(quota1.accepted, true);
+    assert.equal(sentMails.length, 1);
+
+    fakeNowMs += 60_000;
+    const readAllRes = await fetch(`${baseUrl}/api/v1/notifications/read-all`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({}),
+    });
+    assert.equal(readAllRes.status, 200);
+
+    // Poll 1 min later & 3 hours later (< 4h custom readCooldownSec): stays read, no new email
+    fakeNowMs += 60_000;
+    const quotaPoll1 = await hub.proactive.emitSignal({
+      ruleId: 'personal_node_health',
+      source: 'node_health',
+      priority: 'P1',
+      eventType: 'alert',
+      dedupeKey: 'node_health:quota:claude',
+      title: '模型额度预警：Claude 剩余 12%',
+      conclusion: 'Claude 剩余额度仅 12%。',
+    });
+    assert.equal(quotaPoll1.accepted, false);
+    assert.equal(quotaPoll1.reason, 'read_cooldown_active');
+    assert.equal(hub.db.getUnreadNotificationCounts().unreadCount, 0);
+    assert.equal(sentMails.length, 1);
+
+    // 3. P1 progress marked read stays read during readCooldownSec
+    const prog1 = await hub.proactive.emitSignal({
+      ruleId: 'personal_long_task',
+      source: 'long_task',
+      priority: 'P1',
+      eventType: 'progress',
+      dedupeKey: 'long_task:milestone:read_test',
+      title: '阶段里程碑：演示任务',
+      conclusion: '阶段 1 完成',
+    });
+    assert.equal(prog1.accepted, true);
+    assert.equal(sentMails.length, 2);
+    hub.proactive.markNotificationRead(prog1.notification!.notificationId);
+
+    fakeNowMs += 10 * 60_000;
+    const prog2 = await hub.proactive.emitSignal({
+      ruleId: 'personal_long_task',
+      source: 'long_task',
+      priority: 'P1',
+      eventType: 'progress',
+      dedupeKey: 'long_task:milestone:read_test',
+      title: '阶段里程碑：演示任务',
+      conclusion: '阶段 1 补充',
+    });
+    assert.equal(prog2.accepted, false);
+    assert.equal(prog2.reason, 'read_cooldown_active');
+    assert.equal(hub.db.getNotification(prog1.notification!.notificationId)?.status, 'read');
+    assert.equal(sentMails.length, 2);
+
+    // 4. Deferred quiet-hours P1 notification marked read before morning does NOT send morning email
+    fakeNowMs = Date.parse('2027-01-02T15:30:00.000Z'); // 23:30 +08:00 (quiet hours)
+    const deferred = await hub.proactive.emitSignal({
+      ruleId: 'personal_long_task',
+      source: 'long_task',
+      priority: 'P1',
+      eventType: 'progress',
+      dedupeKey: 'long_task:done:quiet_read_test',
+      title: '任务完成：夜间任务',
+      conclusion: '已在夜间完成',
+    });
+    assert.equal(deferred.deferred, true);
+    assert.equal(sentMails.length, 2);
+
+    hub.proactive.markNotificationRead(deferred.notification!.notificationId);
+
+    fakeNowMs = Date.parse('2027-01-03T00:05:00.000Z'); // 08:05 +08:00
+    const flushed = await hub.proactive.flushDeferredNotifications();
+    assert.equal(flushed, 0);
+    assert.equal(sentMails.length, 2, 'Already-read deferred notification must not send morning email');
   });
 });
