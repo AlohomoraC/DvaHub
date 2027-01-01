@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import {
+  NETWORK_SAFETY_PROMPT,
   createDefaultHubConfig,
   createDefaultNodeConfig,
   type AgentDriver,
@@ -1370,6 +1371,7 @@ describe('D.va Mandatory Isolated Acceptance Benchcase Suite (BC-01 .. BC-08)', 
 
     // 3. Verify original prompt & legacy non-worktree directory were preserved without false `isWorktree: true`
     const retriedTurn = recoveredDriver.turns[0]!;
+    assert.ok(retriedTurn.prompt.startsWith(NETWORK_SAFETY_PROMPT));
     assert.equal(retriedTurn.mode, 'new');
     assert.match(retriedTurn.prompt, /排查客户端版本的 Codex 与 Antigravity 会话读取链路/);
     assert.equal(path.resolve(retriedTurn.cwd), path.resolve(legacyRuntimeDir));
@@ -1407,6 +1409,7 @@ describe('D.va Mandatory Isolated Acceptance Benchcase Suite (BC-01 .. BC-08)', 
     assert.equal(hub.db.listSessionsForTask(task.taskId)[0]?.agentKind, 'codex');
     await waitFor(() => hub.db.getTask(task.taskId)?.status === 'done');
     assert.equal(codex.turns[0]?.readOnly, true);
+    for (const turn of codex.turns) assert.ok(turn.prompt.startsWith(NETWORK_SAFETY_PROMPT));
     const workers = codex.turns.filter((turn) => !turn.readOnly);
     assert.equal(workers.length, 2);
     assert.notEqual(workers[0]?.cwd, workers[1]?.cwd);
@@ -1557,6 +1560,7 @@ describe('D.va Mandatory Isolated Acceptance Benchcase Suite (BC-01 .. BC-08)', 
     await waitFor(() => hub.db.getTask(topic2TaskId)?.status === 'done');
 
     const dispatchedTurn = codex.turns[1]!;
+    assert.ok(dispatchedTurn.prompt.startsWith(NETWORK_SAFETY_PROMPT));
     assert.match(dispatchedTurn.prompt, /## 任务目标/, 'Must contain structured task goal section');
     assert.match(dispatchedTurn.prompt, /默认视图按 Agent 角色展示语义动态/, 'Must carry verbatim Topic 2 proposal');
     assert.match(dispatchedTurn.prompt, /底层执行脚本默认收进折叠面板/, 'Must carry full Topic 2 details');
@@ -1591,6 +1595,7 @@ describe('D.va Mandatory Isolated Acceptance Benchcase Suite (BC-01 .. BC-08)', 
     await waitFor(() => hub.db.getTask(topic2TaskId)?.status === 'done');
 
     const resumedTurn = codex.turns[2]!;
+    assert.ok(resumedTurn.prompt.startsWith(NETWORK_SAFETY_PROMPT));
     assert.equal(resumedTurn.mode, 'resume');
     assert.match(resumedTurn.prompt, /默认视图按 Agent 角色展示语义动态/, 'Resumed turn must still retain Topic 2 plan across halted task_link');
     assert.doesNotMatch(resumedTurn.prompt, /支付订单状态机/, 'Earlier Topic 1 must remain isolated');
@@ -1723,6 +1728,8 @@ describe('D.va Mandatory Isolated Acceptance Benchcase Suite (BC-01 .. BC-08)', 
       }),
     });
     assert.equal(chatRes.status, 200);
+    assert.ok(capturedSystemPrompt.startsWith(NETWORK_SAFETY_PROMPT));
+    assert.equal(capturedSystemPrompt.split(NETWORK_SAFETY_PROMPT).length, 2);
     assert.match(capturedSystemPrompt, /你是 Nova（个人超级助手与跨端多 Agent 调度总控）/);
     assert.match(capturedSystemPrompt, /助手灵魂与人设设定 \(SOUL\.md\)/);
     assert.match(capturedSystemPrompt, /崇尚第一性原理与零冗余极简架构设计/);

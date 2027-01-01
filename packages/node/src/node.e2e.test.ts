@@ -6,6 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import WebSocket from 'ws';
 import {
+  NETWORK_SAFETY_PROMPT,
   createDefaultHubConfig,
   createDefaultNodeConfig,
   type AgentDriver,
@@ -19,6 +20,7 @@ import { DshRuntimeSocketBridge } from '@dva/dsh-cordis-plugin';
 import { DvaNodeDaemon } from './daemon.js';
 
 class ProgrammableTestDriver implements AgentDriver {
+  readonly supportsIsolatedRetry = true;
   public readonly receivedInputs: DriverStartTurnInput[] = [];
 
   constructor(
@@ -382,6 +384,7 @@ describe('End-to-End D.va Hub <-> Node <-> Drivers <-> Worktree & Handoff', () =
   });
 
   it('triggers RescueHook on primary network error and completes Worktree Diff, Rework (.dva/memory.md learning), and 1-Click Merge', async () => {
+    const proxyBefore = process.env.HTTPS_PROXY;
     let codexAttempts = 0;
     const flakyNetworkCodex = new ProgrammableTestDriver('codex', async (input) => {
       codexAttempts++;
@@ -443,6 +446,13 @@ describe('End-to-End D.va Hub <-> Node <-> Drivers <-> Worktree & Handoff', () =
     });
     await waitForCondition(() => hub.db.getTask(wtTask.taskId)?.status === 'done');
     assert.equal(codexAttempts, 2);
+    for (const turn of [...flakyNetworkCodex.receivedInputs, ...rescueDoubao.receivedInputs]) {
+      assert.ok(turn.prompt.startsWith(NETWORK_SAFETY_PROMPT));
+    }
+    assert.equal(flakyNetworkCodex.receivedInputs[0]?.retryRoute, undefined);
+    assert.equal(flakyNetworkCodex.receivedInputs[1]?.retryRoute, 'DIRECT');
+    assert.equal(rescueDoubao.receivedInputs[0]?.retryRoute, undefined);
+    assert.equal(process.env.HTTPS_PROXY, proxyBefore);
 
     // 2. Request Rework with review lesson -> verifies lesson is persisted to `<repo>/.dva/memory.md`
     await fetch(`${baseUrl}/dva/api/v1/tasks/${wtTask.taskId}/rework`, {

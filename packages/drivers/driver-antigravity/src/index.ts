@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
+  agentChildEnv,
   expandHomePath,
   type AgentDriver,
   type ChecklistItem,
@@ -33,6 +34,7 @@ interface AntigravityConversation {
  * Fallback mode: Connect HTTP+JSON `ConversationService` (`ls_address` + `csrf_token`).
  */
 export class AntigravityConversationDriver implements AgentDriver {
+  public readonly supportsIsolatedRetry = true;
   public readonly agentKind = 'antigravity' as const;
   private readonly cancelledSessions = new Set<string>();
   private readonly runningProcs = new Map<string, ChildProcess>();
@@ -103,13 +105,13 @@ export class AntigravityConversationDriver implements AgentDriver {
         userName = undefined;
       }
     }
-    return {
+    return agentChildEnv({
       ...process.env,
       HOME: homeDir,
       ...(userName ? { USER: userName } : {}),
       ...(this.config.env ?? {}),
       PATH: nextPath,
-    };
+    }, this.config);
   }
 
   async getDescriptor(): Promise<DriverCapabilityDescriptor> {
@@ -249,6 +251,7 @@ export class AntigravityConversationDriver implements AgentDriver {
       return this.runTurnViaAgyCli(agyBin, input);
     }
 
+    if (input.retryRoute) throw new Error('共享 Antigravity 服务不支持独立代理重试');
     if (!this.lsAddress) {
       throw new Error(
         'Antigravity CLI (agy) is not installed at ~/.local/bin/agy and drivers.antigravity.ls_address is not configured',
@@ -309,7 +312,10 @@ export class AntigravityConversationDriver implements AgentDriver {
       args.push('--model', targetModel);
     }
 
-    const env = this.buildChildEnv(agyBin);
+    if (input.retryRoute || this.config.proxy_url || this.config.network_mode === 'direct') {
+      args.push('--no-server');
+    }
+    const env = agentChildEnv(this.buildChildEnv(agyBin), {}, input.retryRoute);
 
     return new Promise<DriverTurnResult>((resolve, reject) => {
       const child = spawn(agyBin, args, {

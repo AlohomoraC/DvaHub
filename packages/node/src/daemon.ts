@@ -17,6 +17,9 @@ import {
   sanitizeSummaryCodeBlocks,
   sanitizeThinkingChunkForCompliance,
   stripDiffStatPayloads,
+  parseRetryRoute,
+  withNetworkSafety,
+  type DriverStartTurnInput,
   type AgentDriver,
   type AgentKind,
   type BrainInferParams,
@@ -72,6 +75,11 @@ interface CollaborativeDrivers {
   manager: AgentDriver;
   workers: [AgentDriver, AgentDriver];
   healthyKinds: AgentKind[];
+}
+
+// Apply at dispatch so stored task text and generated titles stay unchanged.
+function runAgentTurn(driver: AgentDriver, input: DriverStartTurnInput): Promise<DriverTurnResult> {
+  return driver.runTurn({ ...input, prompt: withNetworkSafety(input.prompt) });
 }
 
 interface ActiveSessionRuntime {
@@ -1232,7 +1240,7 @@ export class DvaNodeDaemon {
     try {
       const marker = `BENCH_OK_${crypto.randomUUID().slice(0, 8)}`;
       const runScratchWith = async (drv: AgentDriver) => {
-        const turnRes = await drv.runTurn({
+        const turnRes = await runAgentTurn(drv, {
           taskId: `bench_${Date.now()}`,
           sessionRefId: `bench_sess_${crypto.randomUUID().slice(0, 8)}`,
           cwd: scratchDir,
@@ -1313,7 +1321,7 @@ export class DvaNodeDaemon {
   private async handleBrainInfer(params: BrainInferParams): Promise<BrainInferResult> {
     const createdEphemeralSessions: Array<{ driver: AgentDriver; nativeSessionId: string }> = [];
     const runInferOn = async (drv: AgentDriver, modelOverride?: string) => {
-      const turnRes = await drv.runTurn({
+      const turnRes = await runAgentTurn(drv, {
         taskId: `brain_infer_${Date.now()}`,
         sessionRefId: `brain_sess_${crypto.randomUUID().slice(0, 8)}`,
         cwd: os.tmpdir(),
@@ -1361,6 +1369,12 @@ export class DvaNodeDaemon {
         await entry.driver.deleteSession?.(entry.nativeSessionId).catch(() => false);
       }
     }
+  }
+
+  private async healthyPeers(exclude: AgentKind): Promise<AgentKind[]> {
+    const peers = [...this.drivers.values()].filter((d) => d.agentKind !== exclude);
+    const reports = await Promise.all(peers.map((d) => d.doctor().catch(() => ({ healthy: false }))));
+    return peers.filter((_, i) => reports[i]?.healthy).map((d) => d.agentKind);
   }
 
   private async findHealthyPeerFailoverDriver(excludedKind: string): Promise<AgentDriver | null> {
@@ -1507,8 +1521,9 @@ export class DvaNodeDaemon {
       ? '\n\n【数据合规要求：当前设备已开启严格数据合规模式，最终回复仅汇报修改结论、影响范围与验证结果，严禁大段粘贴源代码文件原文】'
       : '';
 
-    const runDriverOnce = (targetDriver: AgentDriver, customPrompt?: string) =>
-      targetDriver.runTurn({
+    const runDriverOnce = (targetDriver: AgentDriver, customPrompt?: string, retryRoute?: string) =>
+      runAgentTurn(targetDriver, {
+        retryRoute,
         taskId: runtime.taskId,
         sessionRefId: runtime.sessionRefId,
         nativeSessionId: turnOpts.mode === 'new' ? undefined : runtime.nativeSessionId,
@@ -1543,7 +1558,8 @@ export class DvaNodeDaemon {
             });
             runtime.agentKind = peerDriver.agentKind;
             runtime.nativeSessionId = '';
-            turnResult = await runDriverOnce(peerDriver);
+            driver = peerDriver;
+            turnResult = await runDriverOnce(driver);
           }
         }
         if (
@@ -1565,14 +1581,14 @@ export class DvaNodeDaemon {
           taskId: runtime.taskId,
           sessionRefId: runtime.sessionRefId,
           phase: 'activity',
-          summaryText: `⚠️ 主力工具 ${driver.agentKind} 遇到网络/代理异常（${errMsg.slice(0, 80)}），已转交救急 Agent (${rescueDriver.agentKind}) 修复网络或代班执行…`,
+          summaryText: `⚠️ 主力工具 ${driver.agentKind} 遇到网络/代理异常（${errMsg.slice(0, 80)}），已转交救急 Agent (${rescueDriver.agentKind}) 诊断网络或代班执行…`,
           timestamp: Date.now(),
         });
 
         const rescuePrompt = [
           '[DVA_RESCUE_MODE]',
           `主力工具 '${driver.agentKind}' 启动或连接时发生网络异常：${errMsg}`,
-          '请先检查并尝试修复本机代理配置（若已修复请在回复首行输出 [NETWORK_REPAIRED] <代理地址或DIRECT>）；',
+          '只读诊断，不得改动本机网络配置。可在首行建议 [NETWORK_REPAIRED] http://127.0.0.1:端口 或 [NETWORK_REPAIRED] DIRECT，仅供目标工具独立重试。',
           '若当前外网环境确实无法恢复，请直接在当前项目工作区代班完成以下原定任务：',
           turnOpts.prompt,
         ].join('\n\n');
@@ -1580,25 +1596,37 @@ export class DvaNodeDaemon {
         const rescueOutcome = await runDriverOnce(rescueDriver, rescuePrompt);
         if (rescueOutcome.finalSummaryMd.startsWith('[NETWORK_REPAIRED]')) {
           const firstLine = rescueOutcome.finalSummaryMd.split(/\r?\n/)[0]!;
-          const repairedTarget = firstLine.replace('[NETWORK_REPAIRED]', '').trim();
-          if (repairedTarget === 'DIRECT') {
-            delete process.env.HTTP_PROXY;
-            delete process.env.HTTPS_PROXY;
-            delete process.env.ALL_PROXY;
-          } else if (repairedTarget.startsWith('http')) {
-            process.env.HTTP_PROXY = repairedTarget;
-            process.env.HTTPS_PROXY = repairedTarget;
+          if (rescueOutcome.status !== 'done' || !driver.supportsIsolatedRetry) {
+            throw new Error(`${driver.agentKind} 无法安全应用独立代理重试，已保留原网络配置`);
           }
+          const retryRoute = parseRetryRoute(firstLine.slice('[NETWORK_REPAIRED]'.length).trim());
 
           this.sendNotificationToHub('event.milestone', {
             taskId: runtime.taskId,
             sessionRefId: runtime.sessionRefId,
             phase: 'activity',
-            summaryText: `✅ ${rescueDriver.agentKind} 已修复本机代理环境 (${repairedTarget})，正在重新启动 ${driver.agentKind}…`,
+            summaryText: `${driver.agentKind} 正在使用独立网络配置重试`,
             timestamp: Date.now(),
           });
 
-          turnResult = await runDriverOnce(driver);
+          const before = await this.healthyPeers(driver.agentKind);
+          if (runtime.status === 'idle') return;
+          try {
+            turnResult = await runDriverOnce(driver, undefined, retryRoute);
+          } finally {
+            // The temporary child has exited. No shared state needs restoring.
+            const after = await this.healthyPeers(driver.agentKind);
+            const degraded = before.filter((kind) => !after.includes(kind));
+            if (degraded.length) {
+              this.sendNotificationToHub('event.milestone', {
+                taskId: runtime.taskId,
+                sessionRefId: runtime.sessionRefId,
+                phase: 'activity',
+                summaryText: `独立重试已结束，以下 Agent 探活异常：${degraded.join('、')}`,
+                timestamp: Date.now(),
+              });
+            }
+          }
         } else {
           runtime.agentKind = rescueDriver.agentKind;
           turnResult = {
@@ -1789,7 +1817,7 @@ export class DvaNodeDaemon {
     let timer: NodeJS.Timeout | undefined;
     try {
       const turnRes = await Promise.race([
-        managerDriver.runTurn({
+        runAgentTurn(managerDriver, {
           taskId: `plan_${Date.now()}`,
           sessionRefId: sessId,
           cwd: rootCwd,
@@ -2020,7 +2048,7 @@ export class DvaNodeDaemon {
           `完整用户需求：\n${params.prompt}${complianceSuffix}`,
         ].join('\n\n');
 
-        const turnRes = await drv.runTurn({
+        const turnRes = await runAgentTurn(drv, {
           taskId: params.taskId,
           sessionRefId: rootSessionRefId,
           cwd: ws.cwd,

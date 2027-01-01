@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  agentChildEnv,
   expandHomePath,
   type AgentDriver,
   type ChecklistItem,
@@ -59,6 +60,7 @@ function resolveWorkBuddyNodeEnv(): NodeJS.ProcessEnv {
  * Client Manager (`readOnly` planning/contract) and isolated Worktree Worker.
  */
 export class WorkBuddyStreamJsonDriver implements AgentDriver {
+  public readonly supportsIsolatedRetry = true;
   public readonly agentKind = 'workbuddy' as const;
   private readonly runningProcs = new Map<string, ChildProcess>();
   private cachedHealth: { expiresAt: number; report: DriverHealthReport } | null = null;
@@ -199,7 +201,7 @@ export class WorkBuddyStreamJsonDriver implements AgentDriver {
     return new Promise<DriverTurnResult>((resolve) => {
       const child = spawn(bin, args, {
         cwd: input.cwd,
-        env: resolveWorkBuddyNodeEnv(),
+        env: agentChildEnv(resolveWorkBuddyNodeEnv(), {}, input.retryRoute),
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       this.runningProcs.set(input.sessionRefId, child);

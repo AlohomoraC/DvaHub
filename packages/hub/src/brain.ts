@@ -15,6 +15,7 @@ import {
   isRpcResponse,
   normalizeVoiceAliases,
   sanitizeVoiceBrief,
+  withNetworkSafety,
   type AgentKind,
   type AliasEntry,
   type BrainProviderKind,
@@ -317,18 +318,18 @@ class WarmCodexAppServerClient {
     });
   }
 
-  dispose(): void {
+  dispose(reason = new Error('Warm codex client disposed')): void {
     this.idleThreadPromise = null;
     this.startPromise = null;
     for (const p of this.pendingRpc.values()) {
       clearTimeout(p.timer);
-      p.reject(new Error('Warm codex client disposed'));
+      p.reject(reason);
     }
     this.pendingRpc.clear();
 
     for (const t of this.activeTurns.values()) {
       clearTimeout(t.timer);
-      t.reject(new Error('Warm codex client disposed'));
+      t.reject(reason);
     }
     this.activeTurns.clear();
 
@@ -376,22 +377,16 @@ class WarmCodexAppServerClient {
         }
       });
 
+      // A pending write can fail after teardown. Only fail the owning process's RPCs.
+      const onTransportError = (error: Error) => {
+        if (this.proc === child) this.dispose(error);
+      };
+      child.on('error', onTransportError);
+      child.stdin.on('error', onTransportError);
       child.on('exit', () => {
-        if (this.proc === child) {
-          this.proc = null;
-          this.idleThreadPromise = null;
-          this.startPromise = null;
-          for (const p of this.pendingRpc.values()) {
-            clearTimeout(p.timer);
-            p.reject(new Error('codex app-server exited'));
-          }
-          this.pendingRpc.clear();
-          for (const t of this.activeTurns.values()) {
-            clearTimeout(t.timer);
-            t.reject(new Error('codex app-server exited'));
-          }
-          this.activeTurns.clear();
-        }
+        if (this.proc !== child) return;
+        this.proc = null;
+        this.dispose(new Error('codex app-server exited'));
       });
 
       await this.callRpc(
@@ -1938,7 +1933,7 @@ export class DualTierBrain {
 
   private async invokeProvider(
     cfg: ModelEndpointConfig,
-    systemPrompt: string,
+    baseSystemPrompt: string,
     userPrompt: string,
     timeoutMs: number,
     jsonMode: boolean,
@@ -1946,6 +1941,7 @@ export class DualTierBrain {
     images?: BrainImageAttachment[],
   ): Promise<string> {
     const normProv = this.normalizeProviderId(cfg.provider);
+    const systemPrompt = withNetworkSafety(baseSystemPrompt);
     const validImages = (images ?? []).filter((img) => Boolean(img.dataUrl || img.storagePath));
 
     if (normProv === 'codex') {

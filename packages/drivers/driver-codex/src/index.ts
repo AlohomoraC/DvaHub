@@ -6,6 +6,9 @@ import {
   createRpcNotification,
   createRpcRequest,
   createRpcResponse,
+  agentChildEnv,
+  NETWORK_SAFETY_PROMPT,
+  withoutNetworkSafetyPrefix,
   expandHomePath,
   isRpcNotification,
   isRpcRequest,
@@ -66,6 +69,7 @@ export function selectHighestSemverBinary(candidates: string[], fallback: string
  * `item/commandExecution/requestApproval`, `item/fileChange/requestApproval`) without PTY scraping.
  */
 export class CodexAppServerDriver implements AgentDriver {
+  public readonly supportsIsolatedRetry = true;
   public readonly agentKind = 'codex' as const;
   private proc: ChildProcessWithoutNullStreams | null = null;
   private startPromise: Promise<void> | null = null;
@@ -77,6 +81,7 @@ export class CodexAppServerDriver implements AgentDriver {
   >();
   private readonly turnsByThread = new Map<string, ActiveCodexTurn>();
   private readonly sessionToThread = new Map<string, string>();
+  private readonly retries = new Map<string, CodexAppServerDriver>();
   private readonly abortedSessions = new Set<string>();
 
   private resolvedBinaryCache: string | null = null;
@@ -169,6 +174,22 @@ export class CodexAppServerDriver implements AgentDriver {
   }
 
   async runTurn(input: DriverStartTurnInput): Promise<DriverTurnResult> {
+    // A running app-server shares its environment across sessions.
+    if (input.retryRoute) {
+      const { retryRoute, ...turn } = input;
+      const retry = new CodexAppServerDriver({
+        ...this.config,
+        network_mode: retryRoute === 'DIRECT' ? 'direct' : 'proxy',
+        proxy_url: retryRoute === 'DIRECT' ? undefined : retryRoute,
+      });
+      this.retries.set(input.sessionRefId, retry);
+      try {
+        return await retry.runTurn(turn);
+      } finally {
+        this.retries.delete(input.sessionRefId);
+        await retry.dispose();
+      }
+    }
     this.abortedSessions.delete(input.sessionRefId);
     await this.ensureAppServerStarted();
     if (this.abortedSessions.delete(input.sessionRefId)) {
@@ -182,6 +203,7 @@ export class CodexAppServerDriver implements AgentDriver {
     const developerInstructions = this.buildDeveloperInstructions(input);
     const isInternalProbe = this.isInternalProbeTask(input.taskId);
     let threadId = input.nativeSessionId;
+    let turnPrompt = input.prompt;
 
     if (!threadId || input.mode === 'new') {
       const started = (await this.callAppServer('thread/start', {
@@ -192,6 +214,7 @@ export class CodexAppServerDriver implements AgentDriver {
         developerInstructions,
       })) as { thread: { id: string } };
       threadId = started.thread.id;
+      turnPrompt = withoutNetworkSafetyPrefix(input.prompt);
     } else if (input.mode === 'fork') {
       const forked = (await this.callAppServer('thread/fork', {
         threadId,
@@ -225,6 +248,7 @@ export class CodexAppServerDriver implements AgentDriver {
           developerInstructions,
         })) as { thread: { id: string } };
         threadId = started.thread.id;
+        turnPrompt = withoutNetworkSafetyPrefix(input.prompt);
       }
     }
 
@@ -258,7 +282,7 @@ export class CodexAppServerDriver implements AgentDriver {
     const turnParams: Record<string, unknown> = {
       threadId,
       cwd: input.cwd,
-      input: [{ type: 'text', text: input.prompt, text_elements: [] }],
+      input: [{ type: 'text', text: turnPrompt, text_elements: [] }],
     };
     if (
       targetModel &&
@@ -301,6 +325,8 @@ export class CodexAppServerDriver implements AgentDriver {
   }
 
   async interrupt(sessionRefId: string, nativeSessionId: string): Promise<boolean> {
+    const retry = this.retries.get(sessionRefId);
+    if (retry) return retry.interrupt(sessionRefId, nativeSessionId);
     this.abortedSessions.add(sessionRefId);
     const threadId = this.sessionToThread.get(sessionRefId) || nativeSessionId;
     const active = threadId ? this.turnsByThread.get(threadId) : undefined;
@@ -328,6 +354,7 @@ export class CodexAppServerDriver implements AgentDriver {
   }
 
   async dispose(): Promise<void> {
+    await Promise.all([...this.retries.values()].map((driver) => driver.dispose()));
     for (const p of this.pendingRpc.values()) {
       clearTimeout(p.timer);
       p.reject(new Error('Codex driver disposed'));
@@ -345,7 +372,7 @@ export class CodexAppServerDriver implements AgentDriver {
   // ==========================================================================
 
   private buildDeveloperInstructions(input: DriverStartTurnInput): string | null {
-    const blocks: string[] = [];
+    const blocks: string[] = [NETWORK_SAFETY_PROMPT];
     if (input.sharedContractMd) {
       blocks.push(`请严格遵循以下跨 Agent 共享接口契约 (shared-contract.md)：\n${input.sharedContractMd}`);
     }
@@ -366,16 +393,8 @@ export class CodexAppServerDriver implements AgentDriver {
 
   private resolveChildEnv(): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = { ...process.env, ...(this.config.env ?? {}) };
-    if (this.config.network_mode === 'direct') {
-      for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) {
-        delete env[k];
-      }
-      return env;
-    }
-    if (this.config.proxy_url) {
-      env.HTTP_PROXY = this.config.proxy_url;
-      env.HTTPS_PROXY = this.config.proxy_url;
-      return env;
+    if (this.config.network_mode === 'direct' || this.config.proxy_url) {
+      return agentChildEnv(env, this.config);
     }
     if (!env.HTTPS_PROXY && !env.https_proxy && process.platform === 'darwin') {
       try {

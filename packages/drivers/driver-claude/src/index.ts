@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
+  agentChildEnv,
   expandHomePath,
   type AgentDriver,
   type ChecklistItem,
@@ -27,6 +28,7 @@ const execFileAsync = promisify(execFile);
  * - Extracts native `TodoWrite` checklists into D.va milestone steps.
  */
 export class ClaudeStreamJsonDriver implements AgentDriver {
+  public readonly supportsIsolatedRetry = true;
   public readonly agentKind = 'claude' as const;
   private readonly runningProcs = new Map<string, ChildProcessWithoutNullStreams>();
   private readonly activeCallbacks = new Map<string, DriverTurnCallbacks>();
@@ -145,6 +147,7 @@ export class ClaudeStreamJsonDriver implements AgentDriver {
     return new Promise<DriverTurnResult>((resolve, reject) => {
       const child = spawn(this.binaryPath, args, {
         cwd: input.cwd,
+        env: agentChildEnv(process.env, {}, input.retryRoute),
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       this.runningProcs.set(input.sessionRefId, child);

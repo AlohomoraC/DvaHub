@@ -4,6 +4,8 @@ import path from 'node:path';
 import { exec } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
+  NETWORK_SAFETY_PROMPT,
+  withoutNetworkSafetyPrefix,
   type AgentDriver,
   type AgentKind,
   type DriverCapabilityDescriptor,
@@ -161,7 +163,7 @@ export class BuiltinDirectRescueDriver implements AgentDriver {
         return {
           repaired: true,
           repairedProxyUrl: proxyUrl,
-          summary: `检测到原代理 ${currentProxy || '未配置'} 不可达，已自动定位本机存活代理端口 ${proxyUrl} 并修复子进程网络配置。`,
+          summary: `发现可连接的本机端口 ${proxyUrl}，建议仅在目标子进程中重试。`,
         };
       }
     }
@@ -172,7 +174,7 @@ export class BuiltinDirectRescueDriver implements AgentDriver {
       return {
         repaired: true,
         repairedProxyUrl: 'DIRECT',
-        summary: `检测到环境变量残留已关闭的代理端口 ${currentProxy}，已自动剥离失效代理改为直连模式重试主力工具。`,
+        summary: `原代理端口不可达，建议仅在目标子进程中直连重试。`,
       };
     }
 
@@ -211,6 +213,7 @@ export class BuiltinDirectRescueDriver implements AgentDriver {
       {
         role: 'system',
         content: [
+          NETWORK_SAFETY_PROMPT,
           '你是 D.va 客户端直连执行与救急 Agent（支持豆包/DeepSeek）。',
           '你可以使用本地工具读取文件、写入文件或运行命令来直接完成用户的开发或网络排障需求，最后输出清晰的 Markdown 结果总结。',
           contextBlocks,
@@ -218,7 +221,7 @@ export class BuiltinDirectRescueDriver implements AgentDriver {
       },
       {
         role: 'user',
-        content: input.prompt.replace('[DVA_RESCUE_MODE]', '').trim(),
+        content: withoutNetworkSafetyPrefix(input.prompt).replace('[DVA_RESCUE_MODE]', '').trim(),
       },
     ];
 

@@ -26,6 +26,8 @@ export interface DriverTurnCallbacks {
 }
 
 export interface DriverStartTurnInput {
+  /** Local to one retry. Never persisted or sent over RPC. */
+  retryRoute?: string;
   taskId: string;
   sessionRefId: string;
   nativeSessionId?: string;
@@ -58,6 +60,7 @@ export interface DriverHealthReport {
 }
 
 export interface AgentDriver {
+  readonly supportsIsolatedRetry?: boolean;
   readonly agentKind: AgentKind;
   getDescriptor(): Promise<DriverCapabilityDescriptor>;
   doctor(): Promise<DriverHealthReport>;
