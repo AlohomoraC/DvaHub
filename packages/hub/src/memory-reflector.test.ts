@@ -107,3 +107,106 @@ test('concurrent writes serialize, demote cold rules, and clear only known L1 fi
   assert.equal(engine.readMemoryFile(doc), '');
   assert.equal(engine.search('开发旧约定').length, 0);
 });
+
+test('memory visualizer engine supports CRUD, promote/demote, multi-jsonl episodes and governance cleanup', async t => {
+  const engine = context(t);
+  await engine.writeStartupMemoryMd('# Global Startup Memory\n- 汇报偏好：先给结论\n');
+
+  // Record metadata from reflector (strong, feedback, idle)
+  const captured: Array<{ source?: string; threadId?: string; taskId?: string; text: string }> = [];
+  const reflector = new MemoryReflector((rule, _proj, _thread, meta) => {
+    captured.push({ source: meta?.source, threadId: meta?.threadId, taskId: meta?.taskId, text: rule.text });
+  }, 25);
+  reflector.observe('conv_a', { text: '以后统一用中文回答' });
+  reflector.observe('conv_b', { text: '应该先运行单测', feedback: true, taskId: 'task_99' });
+  reflector.observe('conv_c', { text: '我偏好简洁汇报' });
+  await Promise.resolve();
+  await delay(40);
+  reflector.close();
+
+  assert.equal(captured.find((c) => c.threadId === 'conv_a')?.source, 'strong');
+  assert.equal(captured.find((c) => c.threadId === 'conv_b')?.source, 'feedback');
+  assert.equal(captured.find((c) => c.threadId === 'conv_b')?.taskId, 'task_99');
+  assert.equal(captured.find((c) => c.threadId === 'conv_c')?.source, 'idle');
+
+  // Add L0 and L1 entries
+  await engine.addMemoryEntry({ tier: 'L0', group: 'global', text: '前端改版必须实测 H5 适配' });
+  await engine.addMemoryEntry({ tier: 'L1', group: 'project', scope: 'air:dva', text: '分支从 master 拉取' });
+  await engine.addMemoryEntry({ tier: 'L1', group: 'domain', scope: 'git', text: '禁止强推主干分支' });
+
+  // Add a second episodes jsonl file to ensure all memory/episodes/*.jsonl are merged in reverse order
+  fs.writeFileSync(
+    path.join(engine.baseDir, 'memory/episodes/2027-01.jsonl'),
+    JSON.stringify({
+      at: '2027-01-01T00:00:00.000Z',
+      action: 'replace',
+      source: 'feedback',
+      doc: 'MEMORY.md',
+      text: '先给结论再展开细节',
+      previous: '- 先给过程',
+      threadId: 'conv_hist',
+      taskId: 'task_hist',
+    }) + '\n',
+    'utf8',
+  );
+
+  const initialOverview = engine.getMemoryOverview([project]);
+  assert.equal(initialOverview.l0.entries.length, 2);
+  assert.equal(initialOverview.l1Projects.length, 1);
+  assert.equal(initialOverview.l1Projects[0]?.label, 'Dva');
+  assert.equal(initialOverview.l1Domains.length, 1);
+  assert.ok(initialOverview.episodes.some((ep) => ep.threadId === 'conv_hist' && ep.taskId === 'task_hist'));
+
+  // Edit entry
+  const l0Target = initialOverview.l0.entries.find((e) => e.text.includes('H5'))!;
+  await engine.updateMemoryEntry({
+    doc: l0Target.doc,
+    lineIndex: l0Target.lineIndex,
+    previousText: l0Target.text,
+    text: '前端改版必须实测 Web 与 H5 双端',
+  });
+  assert.match(engine.readStartupMemoryMd(), /Web 与 H5 双端/);
+
+  // Demote L0 -> L1 domain
+  const afterEdit = engine.getMemoryOverview([project]);
+  const updatedL0 = afterEdit.l0.entries.find((e) => e.text.includes('Web 与 H5 双端'))!;
+  const demoted = await engine.moveMemoryEntry({
+    doc: updatedL0.doc,
+    lineIndex: updatedL0.lineIndex,
+    text: updatedL0.text,
+    targetTier: 'L1',
+    targetGroup: 'domain',
+    targetScope: 'frontend',
+  });
+  assert.equal(demoted.action, 'demote');
+  assert.equal(demoted.toDoc, 'memory/domains/frontend.md');
+  assert.doesNotMatch(engine.readStartupMemoryMd(), /Web 与 H5 双端/);
+
+  // Promote L1 -> L0
+  const afterDemote = engine.getMemoryOverview([project]);
+  const frontendEntry = afterDemote.l1Domains
+    .find((d) => d.scopeKey === 'frontend')!
+    .entries.find((e) => e.text.includes('Web 与 H5 双端'))!;
+  const promoted = await engine.moveMemoryEntry({
+    doc: frontendEntry.doc,
+    lineIndex: frontendEntry.lineIndex,
+    text: frontendEntry.text,
+    targetTier: 'L0',
+  });
+  assert.equal(promoted.action, 'promote');
+  assert.equal(promoted.toDoc, 'MEMORY.md');
+  assert.match(engine.readStartupMemoryMd(), /Web 与 H5 双端/);
+
+  // Delete entry
+  const afterPromote = engine.getMemoryOverview([project]);
+  const gitEntry = afterPromote.l1Domains.find((d) => d.scopeKey === 'git')!.entries[0]!;
+  await engine.deleteMemoryEntry({ doc: gitEntry.doc, lineIndex: gitEntry.lineIndex, text: gitEntry.text });
+  assert.equal(engine.getMemoryOverview([project]).l1Domains.find((d) => d.scopeKey === 'git'), undefined);
+
+  // Governance cleanup: noise & reset_test
+  await engine.addMemoryEntry({ tier: 'L1', group: 'project', scope: 'dva-bench-scratch', text: '临时测试规则' });
+  await engine.addMemoryEntry({ tier: 'L0', group: 'global', text: 'dva-bench 测试记忆条目' });
+  const resetRes = await engine.cleanupMemory('reset_test');
+  assert.ok(resetRes.removedCount >= 2);
+  assert.doesNotMatch(engine.readStartupMemoryMd(), /dva-bench/);
+});

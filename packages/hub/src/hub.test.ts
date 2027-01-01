@@ -57,6 +57,10 @@ describe('@dva/hub control plane', () => {
     cfg.server.db_path = path.join(tmpContextDir, 'test.sqlite');
     cfg.server.context_dir = tmpContextDir;
     cfg.server.admin_token = 'secret';
+    cfg.models.router.provider = 'deepseek';
+    cfg.models.router.api_key = '';
+    cfg.models.planner.provider = 'deepseek';
+    cfg.models.planner.api_key = '';
     const server = new DvaHubServer({ config: cfg });
     const { port } = await server.start();
     try {
@@ -882,5 +886,97 @@ describe('@dva/hub control plane', () => {
       assert.equal(testHub.db.listConversations(200).length, 0);
       await testHub.stop();
     }
+  });
+
+  it('serves standalone /memory route and full memory visualizer governance APIs', async () => {
+    // 1. Standalone route /memory and /dva/memory + trailing slash redirect
+    const pageRes = await fetch(`${baseUrl}/memory`);
+    assert.equal(pageRes.status, 200);
+    const html = await pageRes.text();
+    assert.ok(html.includes('进化'), 'memory.html should render title 进化');
+    assert.ok(html.includes('tab-timeline') && html.includes('tab-library') && html.includes('tab-governance'));
+
+    const subpathPageRes = await fetch(`${baseUrl}/dva/memory`);
+    assert.equal(subpathPageRes.status, 200);
+    await subpathPageRes.text();
+
+    const slashRedirect = await fetch(`${baseUrl}/dva/memory/`, { redirect: 'manual' });
+    assert.equal(slashRedirect.status, 308);
+    assert.equal(slashRedirect.headers.get('location'), '/dva/memory');
+    await slashRedirect.text();
+
+    // 2. GET /api/v1/context includes memorySummary for Settings entry card
+    const ctxRes = await fetch(`${baseUrl}/api/v1/context`);
+    assert.equal(ctxRes.status, 200);
+    const ctxData = (await ctxRes.json()) as { memorySummary?: { l0Bytes: number; l0MaxBytes: number; totalRules: number } };
+    assert.ok(ctxData.memorySummary);
+    assert.equal(ctxData.memorySummary.l0MaxBytes, 2048);
+    assert.ok(ctxData.memorySummary.l0Bytes > 0);
+
+    // 3. CRUD + promote/demote + cleanup via /api/v1/memory/*
+    const addRes = await fetch(`${baseUrl}/api/v1/memory/entries`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tier: 'L1', group: 'project', scope: 'air:dva', text: '提交前必过 bench:local' }),
+    });
+    assert.equal(addRes.status, 200);
+    await addRes.json();
+
+    const ov1Res = await fetch(`${baseUrl}/api/v1/memory/overview`);
+    assert.equal(ov1Res.status, 200);
+    const ov1 = (await ov1Res.json()) as {
+      summary: { totalRules: number; recent7dEvents: number };
+      l1Projects: Array<{ doc: string; entries: Array<{ lineIndex: number; text: string }> }>;
+      episodes: Array<{ action: string; source: string; text?: string }>;
+    };
+    assert.ok(ov1.summary.totalRules >= 2);
+    assert.ok(ov1.summary.recent7dEvents >= 1);
+    const projEntry = ov1.l1Projects[0]!.entries[0]!;
+    assert.equal(projEntry.text, '提交前必过 bench:local');
+
+    // Edit
+    const editRes = await fetch(`${baseUrl}/api/v1/memory/entries`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        doc: ov1.l1Projects[0]!.doc,
+        lineIndex: projEntry.lineIndex,
+        previousText: projEntry.text,
+        text: '提交前必须通过全量门禁',
+      }),
+    });
+    assert.equal(editRes.status, 200);
+    await editRes.json();
+
+    // Promote L1 -> L0
+    const moveRes = await fetch(`${baseUrl}/api/v1/memory/entries/move`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        doc: ov1.l1Projects[0]!.doc,
+        lineIndex: projEntry.lineIndex,
+        text: '提交前必须通过全量门禁',
+        targetTier: 'L0',
+      }),
+    });
+    assert.equal(moveRes.status, 200);
+    await moveRes.json();
+
+    // Cleanup test memory
+    const addTestRes = await fetch(`${baseUrl}/api/v1/memory/entries`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tier: 'L0', text: 'dva-bench 临时测试记忆' }),
+    });
+    assert.equal(addTestRes.status, 200);
+    await addTestRes.json();
+    const cleanupRes = await fetch(`${baseUrl}/api/v1/memory/cleanup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'reset_test' }),
+    });
+    assert.equal(cleanupRes.status, 200);
+    const cleanupOut = (await cleanupRes.json()) as { removedCount: number };
+    assert.ok(cleanupOut.removedCount >= 1);
   });
 });

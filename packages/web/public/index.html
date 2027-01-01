@@ -12,7 +12,7 @@
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="icon" id="site-favicon-link" href="./favicon.png?v=black" type="image/png">
   <link rel="apple-touch-icon" id="site-apple-icon-link" href="./favicon.png?v=black">
-  <link rel="stylesheet" href="./styles.css?v=50">
+  <link rel="stylesheet" href="./styles.css?v=51">
 </head>
 <body>
   <div class="workspace-shell" id="workspace-shell">
@@ -470,6 +470,20 @@
 
         <!-- Memory (Top) & Soul (Bottom) -->
         <section id="stab-memory" class="stack-list" hidden>
+          <a class="memory-evolution-entry-card" id="memory-evolution-entry" href="./memory">
+            <div class="memory-evo-entry-main">
+              <div class="memory-evo-entry-head">
+                <span class="memory-evo-entry-title">进化</span>
+                <span class="memory-evo-entry-pill" id="memory-evo-l0-pill">L0 -- / 2 KB</span>
+              </div>
+              <p class="memory-evo-entry-summary" id="memory-evo-summary">L0 占用加载中 · 近 7 天进化 -- 次</p>
+              <div class="memory-evo-mini-track" aria-hidden="true">
+                <div class="memory-evo-mini-fill" id="memory-evo-mini-fill" style="inline-size: 0%"></div>
+              </div>
+            </div>
+            <span class="memory-evo-entry-arrow" aria-hidden="true">→</span>
+          </a>
+
           <div class="nodes-head-group">
             <h2 class="pane-title">全局记忆</h2>
             <span class="active-version-pill" id="memory-active-badge">
@@ -811,6 +825,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="./assets/app.js?v=50"></script>
+  <script type="module" src="./assets/app.js?v=51"></script>
 </body>
 </html>

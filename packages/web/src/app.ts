@@ -260,7 +260,9 @@ const state: AppState = {
   pendingInteractions: [],
 };
 
-const BASE_PATH = location.pathname.replace(/\/index\.html$/, '').replace(/\/+$/, '');
+const BASE_PATH = location.pathname
+  .replace(/\/(?:index\.html|memory\.html|memory)\/?$/, '')
+  .replace(/\/+$/, '');
 let sessionToken = localStorage.getItem('dva_session_token') || '';
 const DEFAULT_AVATAR_URL = './dva2.jpg';
 const DEFAULT_FAVICON_URL = './favicon.png?v=black';
@@ -450,6 +452,51 @@ function syncSoulStatusUi(): void {
   }
   if (deleteBtn) {
     deleteBtn.hidden = !existingCustom;
+  }
+}
+
+interface MemorySummarySnapshot {
+  l0Bytes: number;
+  l0MaxBytes: number;
+  l0Ratio: number;
+  l0Count: number;
+  l1ProjectCount: number;
+  l1DomainCount: number;
+  totalRules: number;
+  recent7dEvents: number;
+  totalEvents: number;
+}
+
+let savedMemorySummary: MemorySummarySnapshot | null = null;
+
+function formatKbShort(bytes: number): string {
+  const kb = bytes / 1024;
+  return kb >= 10 ? kb.toFixed(1) : kb.toFixed(2).replace(/\.?0+$/, '') || '0';
+}
+
+function renderSettingsEvolutionEntry(summary?: MemorySummarySnapshot | null): void {
+  const card = document.getElementById('memory-evolution-entry') as HTMLAnchorElement | null;
+  const pill = document.getElementById('memory-evo-l0-pill');
+  const summaryEl = document.getElementById('memory-evo-summary');
+  const fillEl = document.getElementById('memory-evo-mini-fill') as HTMLElement | null;
+  if (card) {
+    card.href = apiUrl('/memory');
+  }
+  if (!summary) return;
+  savedMemorySummary = summary;
+  const pct = Math.min(100, Math.round((summary.l0Bytes / Math.max(1, summary.l0MaxBytes)) * 100));
+  if (pill) {
+    pill.textContent = `L0 ${formatKbShort(summary.l0Bytes)} / ${formatKbShort(summary.l0MaxBytes)} KB`;
+    pill.classList.toggle('is-warn', pct >= 70 && pct < 90);
+    pill.classList.toggle('is-danger', pct >= 90);
+  }
+  if (summaryEl) {
+    summaryEl.textContent = `${summary.totalRules} 条生效规则 · 近 7 天进化 ${summary.recent7dEvents} 次`;
+  }
+  if (fillEl) {
+    fillEl.style.inlineSize = `${pct}%`;
+    fillEl.classList.toggle('is-warn', pct >= 70 && pct < 90);
+    fillEl.classList.toggle('is-danger', pct >= 90);
   }
 }
 
@@ -5363,8 +5410,32 @@ function renderSettingsMachinesList(): void {
 }
 
 async function loadSettingsData(): Promise<void> {
-  const [ctxRes, mdlRes, appRes, secRes] = await Promise.all([
-    apiFetch('/api/v1/context'),
+  // Hydrate fast context/memory/soul immediately without waiting on model quota probes
+  const ctxPromise = apiFetch('/api/v1/context').then(async (ctxRes) => {
+    if (!ctxRes.ok) return;
+    const ctx = (await ctxRes.json()) as {
+      soulMd?: string;
+      customSouls?: CustomSoulProfile[];
+      memoryMd: string;
+      memorySummary?: MemorySummarySnapshot;
+    };
+    if (Array.isArray(ctx.customSouls)) {
+      customSoulsCache = ctx.customSouls;
+    }
+    if (typeof ctx.soulMd === 'string') {
+      savedSoulMd = ctx.soulMd;
+      const activeMatch = findMatchingSoulTemplate(ctx.soulMd);
+      selectSoulDraftTab(activeMatch ? activeMatch.id : '__adhoc__', true);
+    } else {
+      syncSoulStatusUi();
+    }
+    savedMemoryMd = ctx.memoryMd || '';
+    (document.getElementById('memory-md-editor') as HTMLTextAreaElement).value = ctx.memoryMd;
+    syncMemoryStatusUi();
+    renderSettingsEvolutionEntry(ctx.memorySummary ?? savedMemorySummary);
+  });
+
+  const [mdlRes, appRes, secRes] = await Promise.all([
     apiFetch('/api/v1/settings/models'),
     apiFetch('/api/v1/settings/appearance'),
     apiFetch('/api/v1/security/overview'),
@@ -5436,26 +5507,7 @@ async function loadSettingsData(): Promise<void> {
     renderSecurityMonitorView();
   }
 
-  if (ctxRes.ok) {
-    const ctx = (await ctxRes.json()) as {
-      soulMd?: string;
-      customSouls?: CustomSoulProfile[];
-      memoryMd: string;
-    };
-    if (Array.isArray(ctx.customSouls)) {
-      customSoulsCache = ctx.customSouls;
-    }
-    if (typeof ctx.soulMd === 'string') {
-      savedSoulMd = ctx.soulMd;
-      const activeMatch = findMatchingSoulTemplate(ctx.soulMd);
-      selectSoulDraftTab(activeMatch ? activeMatch.id : '__adhoc__', true);
-    } else {
-      syncSoulStatusUi();
-    }
-    savedMemoryMd = ctx.memoryMd || '';
-    (document.getElementById('memory-md-editor') as HTMLTextAreaElement).value = ctx.memoryMd;
-    syncMemoryStatusUi();
-  }
+  await ctxPromise;
 
   if (mdlRes.ok) {
     const mdl = (await mdlRes.json()) as {
@@ -5976,6 +6028,17 @@ function connectNamedSse(): void {
       if (data.assistant) applyAssistantIdentity(data.assistant);
       else if (data.avatarUrl) applyDvaAvatar(data.avatarUrl);
     });
+  });
+
+  es.addEventListener('memory.updated', () => {
+    const dlg = document.getElementById('settings-dialog') as HTMLDialogElement | null;
+    if (dlg?.open) {
+      void apiFetch('/api/v1/context').then(async (r) => {
+        if (!r.ok) return;
+        const ctx = (await r.json()) as { memorySummary?: MemorySummarySnapshot };
+        if (ctx.memorySummary) renderSettingsEvolutionEntry(ctx.memorySummary);
+      });
+    }
   });
 
   es.addEventListener('notification.async_completion', (ev) => {
@@ -8008,10 +8071,34 @@ async function init(): Promise<void> {
   });
 
   function returnToReport(): boolean {
-    const report = new URLSearchParams(location.search).get('report');
+    const params = new URLSearchParams(location.search);
+    const next = params.get('next');
+    if (next && /^\/memory(?:[?#].*)?$/.test(next)) {
+      location.replace(apiUrl(next));
+      return true;
+    }
+    const report = params.get('report');
     if (!report || !/^\/reports\/\d{4}\/[a-z0-9-]+\/[a-z0-9-]+\/$/.test(report)) return false;
     location.replace(apiUrl(report));
     return true;
+  }
+
+  async function applyInitialDeepLink(): Promise<void> {
+    const params = new URLSearchParams(location.search);
+    const targetThread = params.get('thread');
+    const targetTask = params.get('task');
+    const targetId = targetTask || targetThread;
+    if (!targetId) return;
+    const exists =
+      state.conversations.some((c) => c.conversationId === targetId) ||
+      state.tasks.some((t) => t.taskId === targetId);
+    if (exists) {
+      await selectThread(targetId);
+    }
+    params.delete('thread');
+    params.delete('task');
+    const cleanSearch = params.toString();
+    history.replaceState(null, '', `${location.pathname}${cleanSearch ? `?${cleanSearch}` : ''}${location.hash}`);
   }
 
   // Auth check & Email OTP / Bootstrap Login
@@ -8036,7 +8123,9 @@ async function init(): Promise<void> {
     if (auth.authRequired && !auth.authenticated) {
       (document.getElementById('login-dialog') as HTMLDialogElement).showModal();
     } else {
+      if (returnToReport()) return;
       await refreshAll();
+      await applyInitialDeepLink();
       connectNamedSse();
     }
   }
@@ -8523,6 +8612,11 @@ async function init(): Promise<void> {
       savedMemoryMd = typeof out.memoryMd === 'string' ? out.memoryMd : md;
       syncMemoryStatusUi();
       fb.textContent = '已保存';
+      void apiFetch('/api/v1/context').then(async (r) => {
+        if (!r.ok) return;
+        const ctx = (await r.json()) as { memorySummary?: MemorySummarySnapshot };
+        if (ctx.memorySummary) renderSettingsEvolutionEntry(ctx.memorySummary);
+      });
     }
   });
 

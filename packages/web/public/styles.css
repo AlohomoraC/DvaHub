@@ -5363,3 +5363,107 @@ dva-auth input { min-width: 0; flex: 1 1 13rem; padding: .6rem; border: 1px soli
 dva-auth small { flex-basis: 100%; }
 dva-auth img { width: min(100%, 14rem); margin-inline: auto; image-rendering: pixelated; }
 dva-auth span { font-variant-numeric: tabular-nums; }
+
+/* Settings -> Memory: Evolution Visualizer Entry Card */
+.memory-evolution-entry-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.9rem;
+  padding: 0.9rem 1rem;
+  border: 1px solid var(--border-color);
+  border-radius: 0.85rem;
+  background: var(--bg-card);
+  color: var(--text-main);
+  text-decoration: none;
+  transition: border-color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.memory-evolution-entry-card:hover {
+  border-color: color-mix(in srgb, var(--text-main) 24%, transparent);
+  box-shadow: 0 2px 10px rgba(20, 20, 19, 0.05);
+}
+
+.memory-evo-entry-main {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  display: grid;
+  gap: 0.32rem;
+}
+
+.memory-evo-entry-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.memory-evo-entry-title {
+  font-size: 0.98rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.memory-evo-entry-pill {
+  font-size: 0.74rem;
+  font-variant-numeric: tabular-nums;
+  padding: 0.14rem 0.5rem;
+  border-radius: 999px;
+  background: var(--bg-sidebar);
+  color: var(--text-sub);
+  border: 1px solid var(--border-color);
+}
+
+.memory-evo-entry-pill.is-warn {
+  color: var(--warn-color);
+  border-color: color-mix(in srgb, var(--warn-color) 35%, transparent);
+}
+
+.memory-evo-entry-pill.is-danger {
+  color: var(--danger-color);
+  border-color: color-mix(in srgb, var(--danger-color) 35%, transparent);
+}
+
+.memory-evo-entry-summary {
+  margin: 0;
+  font-size: 0.82rem;
+  color: var(--text-sub);
+  line-height: 1.4;
+}
+
+.memory-evo-mini-track {
+  inline-size: 100%;
+  block-size: 4px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  overflow: hidden;
+  margin-block-start: 0.12rem;
+}
+
+.memory-evo-mini-fill {
+  block-size: 100%;
+  border-radius: inherit;
+  background: var(--ok-color);
+  transition: inline-size 0.25s ease;
+}
+
+.memory-evo-mini-fill.is-warn {
+  background: var(--warn-color);
+}
+
+.memory-evo-mini-fill.is-danger {
+  background: var(--danger-color);
+}
+
+.memory-evo-entry-arrow {
+  flex: none;
+  font-size: 1rem;
+  color: var(--text-sub);
+  transition: transform 0.16s ease, color 0.16s ease;
+}
+
+.memory-evolution-entry-card:hover .memory-evo-entry-arrow {
+  color: var(--text-main);
+  transform: translateX(2px);
+}

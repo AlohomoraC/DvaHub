@@ -410,9 +410,9 @@ export class DvaHubServer {
     const plannerCfg = persistedModels?.planner ?? options.config.models.planner;
 
     this.brain = new DualTierBrain(routerCfg, plannerCfg, persistedModels?.profiles);
-    this.reflector = new MemoryReflector(async (rule, project, threadId) => {
+    this.reflector = new MemoryReflector(async (rule, project, threadId, meta) => {
       try {
-        const scope = await this.contextEngine.learn(rule, project);
+        const scope = await this.contextEngine.learn(rule, project, meta);
         if (scope) this.broadcastEvent({ type: 'memory.updated', scope });
       } catch (error) {
         console.error('[memory] reflection failed', error);
@@ -792,7 +792,13 @@ export class DvaHubServer {
       (linked ? projects.find(p => p.projectId === linked.projectId)
         : matchProject(priorUserText ?? '', projects));
     const feedback = !!linked && ['done', 'failed', 'parked'].includes(linked.status);
-    this.reflector.observe(activeThreadId, { text, project, feedback, priorUserText });
+    this.reflector.observe(activeThreadId, {
+      text,
+      project,
+      feedback,
+      priorUserText,
+      taskId: linked?.taskId ?? undefined,
+    });
 
     // Check explicit "记住：..." memory instruction before routing
     const explicitRule = this.contextEngine.extractExplicitRememberRule(text);
@@ -2390,6 +2396,20 @@ export class DvaHubServer {
         return;
       }
 
+      if ((method === 'GET' || method === 'HEAD') && pathname === '/memory/') {
+        const forwardedPrefix =
+          typeof req.headers['x-forwarded-prefix'] === 'string'
+            ? req.headers['x-forwarded-prefix']
+            : '';
+        const derivedPrefix =
+          forwardedPrefix ||
+          url.pathname.slice(0, Math.max(0, url.pathname.length - pathname.length));
+        const cleanPrefix = derivedPrefix.replace(/\/+$/, '');
+        res.writeHead(308, { Location: `${cleanPrefix}/memory${url.search}` });
+        res.end();
+        return;
+      }
+
       if ((method === 'GET' || method === 'HEAD') && !pathname.startsWith('/api/')) {
         this.serveStaticWebAsset(pathname, res, method === 'HEAD');
         return;
@@ -2680,13 +2700,154 @@ export class DvaHubServer {
       }
 
       if (method === 'GET' && pathname === '/api/v1/context') {
+        const projects = this.db.listProjects();
         this.sendJson(res, 200, {
           soulMd: this.contextEngine.readSoulMd(),
           customSouls: this.getCustomSouls(),
           memoryMd: this.contextEngine.readStartupMemoryMd(),
           memoryFiles: this.contextEngine.listMemoryFiles(),
           projectNotes: this.contextEngine.listProjectNotes(),
+          memorySummary: this.contextEngine.getMemorySummary(projects),
         });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/v1/memory/overview') {
+        const projects = this.db.listProjects();
+        const rawLimit = Number(url.searchParams.get('limit') || '200');
+        const episodeLimit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(500, Math.floor(rawLimit)) : 200;
+        const overview = this.contextEngine.getMemoryOverview(projects, { episodeLimit });
+        const enrichedEpisodes = overview.episodes.map((ep) => {
+          const conv = ep.threadId ? this.db.getConversation(ep.threadId) : null;
+          const task = ep.taskId ? this.db.getTask(ep.taskId) : null;
+          return {
+            ...ep,
+            threadTitle: conv?.title ?? undefined,
+            taskTitle: task?.title ?? undefined,
+          };
+        });
+        this.sendJson(res, 200, {
+          ...overview,
+          episodes: enrichedEpisodes,
+          projects: projects.map((p) => ({
+            projectId: p.projectId,
+            name: p.name,
+            machineId: p.machineId,
+          })),
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/v1/memory/entries') {
+        const body = await this.readJsonBody<{
+          tier?: 'L0' | 'L1';
+          group?: 'global' | 'project' | 'domain';
+          scope?: string;
+          text?: string;
+        }>(req);
+        try {
+          const result = await this.contextEngine.addMemoryEntry({
+            tier: body.tier === 'L1' ? 'L1' : 'L0',
+            group: body.group,
+            scope: body.scope,
+            text: String(body.text ?? ''),
+          });
+          this.broadcastEvent({ type: 'memory.updated', scope: result.doc === 'MEMORY.md' ? 'global' : result.doc });
+          this.sendJson(res, 200, { ok: true, ...result });
+        } catch (err) {
+          this.sendJson(res, 400, { error: err instanceof Error ? err.message : '新增记忆失败' });
+        }
+        return;
+      }
+
+      if (method === 'PATCH' && pathname === '/api/v1/memory/entries') {
+        const body = await this.readJsonBody<{
+          doc?: string;
+          lineIndex?: number;
+          previousText?: string;
+          text?: string;
+        }>(req);
+        try {
+          const result = await this.contextEngine.updateMemoryEntry({
+            doc: String(body.doc ?? ''),
+            lineIndex: typeof body.lineIndex === 'number' ? body.lineIndex : undefined,
+            previousText: typeof body.previousText === 'string' ? body.previousText : undefined,
+            text: String(body.text ?? ''),
+          });
+          this.broadcastEvent({ type: 'memory.updated', scope: result.doc === 'MEMORY.md' ? 'global' : result.doc });
+          this.sendJson(res, 200, { ok: true, ...result });
+        } catch (err) {
+          this.sendJson(res, 400, { error: err instanceof Error ? err.message : '更新记忆失败' });
+        }
+        return;
+      }
+
+      if (method === 'DELETE' && pathname === '/api/v1/memory/entries') {
+        const body = await this.readJsonBody<{
+          doc?: string;
+          lineIndex?: number;
+          text?: string;
+        }>(req);
+        try {
+          const result = await this.contextEngine.deleteMemoryEntry({
+            doc: String(body.doc ?? ''),
+            lineIndex: typeof body.lineIndex === 'number' ? body.lineIndex : undefined,
+            text: typeof body.text === 'string' ? body.text : undefined,
+          });
+          this.broadcastEvent({ type: 'memory.updated', scope: result.doc === 'MEMORY.md' ? 'global' : result.doc });
+          this.sendJson(res, 200, { ok: true, ...result });
+        } catch (err) {
+          this.sendJson(res, 400, { error: err instanceof Error ? err.message : '删除记忆失败' });
+        }
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/v1/memory/entries/move') {
+        const body = await this.readJsonBody<{
+          doc?: string;
+          lineIndex?: number;
+          text?: string;
+          targetTier?: 'L0' | 'L1';
+          targetGroup?: 'project' | 'domain';
+          targetScope?: string;
+        }>(req);
+        try {
+          const result = await this.contextEngine.moveMemoryEntry({
+            doc: String(body.doc ?? ''),
+            lineIndex: typeof body.lineIndex === 'number' ? body.lineIndex : undefined,
+            text: typeof body.text === 'string' ? body.text : undefined,
+            targetTier: body.targetTier === 'L1' ? 'L1' : 'L0',
+            targetGroup: body.targetGroup,
+            targetScope: body.targetScope,
+          });
+          this.broadcastEvent({ type: 'memory.updated', scope: 'global' });
+          this.sendJson(res, 200, { ok: true, ...result });
+        } catch (err) {
+          this.sendJson(res, 400, { error: err instanceof Error ? err.message : '调整记忆层级失败' });
+        }
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/v1/memory/cleanup') {
+        const body = await this.readJsonBody<{
+          mode?: 'noise' | 'reset_test' | 'clear_l1_doc';
+          doc?: string;
+        }>(req);
+        try {
+          if (body.mode === 'clear_l1_doc') {
+            const doc = String(body.doc ?? '');
+            await this.contextEngine.clearMemoryFile(doc);
+            this.broadcastEvent({ type: 'memory.updated', scope: doc });
+            this.sendJson(res, 200, { ok: true, removedCount: 1, cleanedDocs: [doc] });
+            return;
+          }
+          const mode = body.mode === 'reset_test' ? 'reset_test' : 'noise';
+          const result = await this.contextEngine.cleanupMemory(mode);
+          this.broadcastEvent({ type: 'memory.updated', scope: 'global' });
+          this.sendJson(res, 200, { ok: true, ...result });
+        } catch (err) {
+          this.sendJson(res, 400, { error: err instanceof Error ? err.message : '清理记忆失败' });
+        }
         return;
       }
 
@@ -4529,7 +4690,12 @@ export class DvaHubServer {
       return;
     }
 
-    const safeRel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+    const safeRel =
+      pathname === '/'
+        ? 'index.html'
+        : pathname === '/memory'
+          ? 'memory.html'
+          : pathname.replace(/^\/+/, '');
     const candidate = path.resolve(this.webDistDir, safeRel);
     if (!candidate.startsWith(path.resolve(this.webDistDir))) {
       this.sendJson(res, 403, { error: 'Forbidden' });

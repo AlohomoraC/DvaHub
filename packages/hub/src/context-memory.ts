@@ -1,14 +1,167 @@
 import crypto from 'node:crypto';
 import type { ProjectRecord } from '@dva/protocol';
-import { describeRule, topics, topicFor, type MemoryRule } from './memory-reflector.js';
+import {
+  describeRule,
+  topics,
+  topicFor,
+  type MemoryEpisodeSource,
+  type MemoryReflectionMeta,
+  type MemoryRule,
+} from './memory-reflector.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { expandHomePath } from '@dva/protocol';
 import type { HubDatabase } from './db.js';
 
+export const L0_MEMORY_BUDGET_BYTES = 2048;
+
+export type MemoryTier = 'L0' | 'L1';
+export type MemoryGroup = 'global' | 'project' | 'domain';
+
+export interface MemoryAuditMeta extends Partial<MemoryReflectionMeta> {
+  fromDoc?: string;
+  toDoc?: string;
+}
+
+export interface MemoryEntry {
+  entryId: string;
+  doc: string;
+  tier: MemoryTier;
+  group: MemoryGroup;
+  scopeKey: string;
+  scopeLabel: string;
+  lineIndex: number;
+  text: string;
+  kind: MemoryRule['kind'];
+  ruleKey: string;
+  hits: number;
+  protected: boolean;
+}
+
+export interface MemoryDocGroup {
+  doc: string;
+  tier: MemoryTier;
+  group: MemoryGroup;
+  scopeKey: string;
+  label: string;
+  projectId?: string;
+  bytes: number;
+  entries: MemoryEntry[];
+}
+
+export interface MemoryEpisodeRecord {
+  id: string;
+  at: string;
+  action: string;
+  source: MemoryEpisodeSource;
+  doc: string;
+  tier: MemoryTier;
+  group: MemoryGroup;
+  scopeKey: string;
+  scopeLabel: string;
+  kind?: MemoryRule['kind'];
+  key?: string;
+  text?: string;
+  previous?: string;
+  threadId?: string;
+  taskId?: string;
+  fromDoc?: string;
+  toDoc?: string;
+}
+
+export interface MemorySummaryStats {
+  l0Bytes: number;
+  l0MaxBytes: number;
+  l0Ratio: number;
+  l0Count: number;
+  l1ProjectCount: number;
+  l1DomainCount: number;
+  totalRules: number;
+  recent7dEvents: number;
+  totalEvents: number;
+}
+
+export interface MemoryOverviewSnapshot {
+  summary: MemorySummaryStats;
+  l0: {
+    doc: 'MEMORY.md';
+    bytes: number;
+    maxBytes: number;
+    markdown: string;
+    entries: MemoryEntry[];
+  };
+  l1Projects: MemoryDocGroup[];
+  l1Domains: MemoryDocGroup[];
+  episodes: MemoryEpisodeRecord[];
+}
+
+const DOMAIN_LABELS: Record<string, string> = {
+  html: 'HTML 报告',
+  python: 'Python',
+  golang: 'Go',
+  typescript: 'TypeScript',
+  frontend: '前端界面',
+  git: 'Git 与分支',
+  deploy: '部署与发布',
+  testing: '测试与验收',
+  network: '网络与代理',
+  communication: '沟通偏好',
+  engineering: '工程规范',
+  pitfall: '避坑指南',
+  mapping: '映射与环境',
+};
+
+const PROTECTED_RULE_PATTERN = /风险偏好|审批|安全红线/;
+const TEST_MEMORY_MARKER =
+  /(?:dva-bench|bench-scratch|test-memory|test-rule|测试记忆|演练记忆|沙箱测试|临时测试|__test__)/i;
+
 const domainDoc = (name: string) => 'memory/domains/' + name + '.md';
 const projectDoc = (project: ProjectRecord) =>
   'memory/projects/' + encodeURIComponent(project.projectId.toLowerCase()) + '.md';
+const projectDocFromScope = (scope: string) =>
+  'memory/projects/' + encodeURIComponent(scope.trim().toLowerCase()) + '.md';
+
+function sanitizeDomainSlug(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  return cleaned || 'engineering';
+}
+
+function isValidMemoryDocPath(doc: string): boolean {
+  if (doc === 'MEMORY.md') return true;
+  if (!/^memory\/(?:projects|domains)\/[^/\\]+\.md$/.test(doc)) return false;
+  if (doc.includes('..') || doc.includes('\0')) return false;
+  return true;
+}
+
+function stripBulletPrefix(line: string): string {
+  return line.replace(/^[-*+]\s+/, '').trim();
+}
+
+function isBulletLine(line: string): boolean {
+  return /^[-*]\s+\S/.test(line.trim());
+}
+
+function normalizeRuleCompare(text: string): string {
+  return stripBulletPrefix(text).replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+function makeEntryId(doc: string, lineIndex: number, text: string): string {
+  return crypto
+    .createHash('sha1')
+    .update(`${doc}#${lineIndex}:${text}`)
+    .digest('hex')
+    .slice(0, 12);
+}
+
+export function formatDomainScopeLabel(scopeKey: string): string {
+  const key = scopeKey.trim().toLowerCase();
+  return DOMAIN_LABELS[key] || scopeKey;
+}
 
 export interface ContextSearchResult {
   docId: string;
@@ -128,10 +281,27 @@ export class FileFirstContextEngine {
     this.indexDocument(doc, doc === 'MEMORY.md' ? 'global' : doc, doc, content);
   }
 
-  private async audit(action: string, doc: string, rule?: MemoryRule, previous?: string) {
+  private async audit(
+    action: string,
+    doc: string,
+    rule?: MemoryRule,
+    previous?: string,
+    meta?: MemoryAuditMeta,
+  ) {
     const dir = path.join(this.baseDir, 'memory/episodes');
     await fs.promises.mkdir(dir, { recursive: true });
-    const event = { at: new Date().toISOString(), action, doc, ...rule, previous };
+    const event: Record<string, unknown> = {
+      at: new Date().toISOString(),
+      action,
+      doc,
+      ...rule,
+      previous,
+    };
+    if (meta?.source) event.source = meta.source;
+    if (meta?.threadId) event.threadId = meta.threadId;
+    if (meta?.taskId) event.taskId = meta.taskId;
+    if (meta?.fromDoc) event.fromDoc = meta.fromDoc;
+    if (meta?.toDoc) event.toDoc = meta.toDoc;
     await fs.promises.appendFile(path.join(dir, 'changes.jsonl'), JSON.stringify(event) + '\n', { mode: 0o600 });
     console.info('[memory]', action, doc, rule?.kind ?? '');
   }
@@ -191,18 +361,28 @@ export class FileFirstContextEngine {
     return this.enqueue(() => this.saveStartupMemory(markdown));
   }
 
-  private async saveStartupMemory(markdown: string) {
+  private async saveStartupMemory(markdown: string, meta?: MemoryAuditMeta) {
     const { saved, archived, hits } = this.budget(markdown);
     for (const line of archived) {
       const rule = describeRule(line.replace(/^[-*] /, ''));
-      await this.mergeLine(domainDoc(topicFor(rule.text) ?? rule.kind), rule, 'demote');
+      await this.mergeLine(domainDoc(topicFor(rule.text) ?? rule.kind), rule, 'demote', {
+        source: meta?.source === 'manual' ? 'system' : meta?.source ?? 'system',
+        threadId: meta?.threadId,
+        taskId: meta?.taskId,
+        fromDoc: 'MEMORY.md',
+      });
     }
     await this.persist('MEMORY.md', saved);
     this.db.setSetting('memory.hits', hits);
     return saved;
   }
 
-  private async mergeLine(doc: string, rule: MemoryRule, action = 'add'): Promise<boolean> {
+  private async mergeLine(
+    doc: string,
+    rule: MemoryRule,
+    action = 'add',
+    meta?: MemoryAuditMeta,
+  ): Promise<boolean> {
     const lines = await this.lines(doc);
     const line = '- ' + rule.text;
     if (action === 'demote' && lines.includes(line)) return false;
@@ -217,26 +397,30 @@ export class FileFirstContextEngine {
     if (previous === line) return false;
     if (previous) lines.splice(index, 1);
     lines.push(line);
-    if (doc === 'MEMORY.md') await this.saveStartupMemory(lines.join('\n'));
+    if (doc === 'MEMORY.md') await this.saveStartupMemory(lines.join('\n'), meta);
     else await this.persist(doc, lines.join('\n') + '\n');
-    await this.audit(previous ? 'replace' : action, doc, rule, previous);
+    await this.audit(previous ? 'replace' : action, doc, rule, previous, meta);
     return true;
   }
 
-  learn(rule: MemoryRule, project?: ProjectRecord): Promise<string | null> {
+  learn(rule: MemoryRule, project?: ProjectRecord, meta?: MemoryReflectionMeta): Promise<string | null> {
     return this.enqueue(async () => {
       const topic = topicFor(rule.text);
       const doc = rule.key.startsWith('alias:') ? 'MEMORY.md'
         : project ? projectDoc(project)
         : topic && rule.kind !== 'communication' ? domainDoc(topic) : 'MEMORY.md';
-      const changed = await this.mergeLine(doc, rule);
+      const changed = await this.mergeLine(doc, rule, 'add', meta);
       if (doc !== 'MEMORY.md') return changed ? doc : null;
       const archive = domainDoc(topic ?? rule.kind);
       const lines = await this.lines(archive);
       const kept = lines.filter(line => !/^[-*] /.test(line) || describeRule(line.slice(2)).key !== rule.key);
       if (kept.length !== lines.length && this.readStartupMemoryMd().split('\n').includes('- ' + rule.text)) {
         await this.persist(archive, kept.join('\n') + '\n');
-        await this.audit('promote', archive, rule, lines.find(line => !kept.includes(line)));
+        await this.audit('promote', archive, rule, lines.find(line => !kept.includes(line)), {
+          ...meta,
+          fromDoc: archive,
+          toDoc: 'MEMORY.md',
+        });
       }
       return changed ? 'global' : null;
     });
@@ -272,7 +456,7 @@ export class FileFirstContextEngine {
     return this.enqueue(async () => {
       if (!this.listMemoryFiles().includes(doc)) throw new Error('Unknown memory file');
       await this.persist(doc, '');
-      await this.audit('clear', doc);
+      await this.audit('clear', doc, undefined, undefined, { source: 'manual' });
     });
   }
 
@@ -285,7 +469,573 @@ export class FileFirstContextEngine {
         if (entry.isFile() && entry.name.endsWith('.md')) docs.push(dir + '/' + entry.name);
       }
     }
-    return docs;
+    return docs.sort();
+  }
+
+  private describeDocScope(
+    doc: string,
+    projects: ProjectRecord[] = [],
+  ): { tier: MemoryTier; group: MemoryGroup; scopeKey: string; scopeLabel: string; projectId?: string } {
+    if (doc === 'MEMORY.md') {
+      return {
+        tier: 'L0',
+        group: 'global',
+        scopeKey: 'global',
+        scopeLabel: '全局铁律',
+      };
+    }
+    if (doc.startsWith('memory/projects/') && doc.endsWith('.md')) {
+      const rawName = doc.slice('memory/projects/'.length, -'.md'.length);
+      let decoded = rawName;
+      try {
+        decoded = decodeURIComponent(rawName);
+      } catch {
+        decoded = rawName;
+      }
+      const matched = projects.find(
+        (p) =>
+          p.projectId.toLowerCase() === decoded.toLowerCase() ||
+          p.name.toLowerCase() === decoded.toLowerCase(),
+      );
+      const shortName = decoded.includes(':') ? decoded.split(':').pop() || decoded : decoded;
+      const prettyFallback = shortName.length <= 24 ? shortName.replace(/^./, (c) => c.toUpperCase()) : shortName;
+      return {
+        tier: 'L1',
+        group: 'project',
+        scopeKey: decoded,
+        scopeLabel: matched?.name || prettyFallback,
+        projectId: matched?.projectId || decoded,
+      };
+    }
+    if (doc.startsWith('memory/domains/') && doc.endsWith('.md')) {
+      const rawName = doc.slice('memory/domains/'.length, -'.md'.length);
+      return {
+        tier: 'L1',
+        group: 'domain',
+        scopeKey: rawName,
+        scopeLabel: formatDomainScopeLabel(rawName),
+      };
+    }
+    return {
+      tier: 'L1',
+      group: 'domain',
+      scopeKey: doc,
+      scopeLabel: doc,
+    };
+  }
+
+  parseEntriesForDoc(doc: string, projects: ProjectRecord[] = []): MemoryEntry[] {
+    if (!isValidMemoryDocPath(doc)) return [];
+    const content = doc === 'MEMORY.md' ? this.readStartupMemoryMd() : this.readDocument(doc);
+    if (!content.trim()) return [];
+    const scope = this.describeDocScope(doc, projects);
+    const hitsMap = doc === 'MEMORY.md'
+      ? (this.db.getSetting<Record<string, number>>('memory.hits') ?? {})
+      : {};
+    const rawLines = content.replace(/\r\n/g, '\n').split('\n');
+    const entries: MemoryEntry[] = [];
+    rawLines.forEach((rawLine, lineIndex) => {
+      if (!isBulletLine(rawLine)) return;
+      const text = stripBulletPrefix(rawLine);
+      if (!text) return;
+      const rule = describeRule(text);
+      entries.push({
+        entryId: makeEntryId(doc, lineIndex, text),
+        doc,
+        tier: scope.tier,
+        group: scope.group,
+        scopeKey: scope.scopeKey,
+        scopeLabel: scope.scopeLabel,
+        lineIndex,
+        text,
+        kind: rule.kind,
+        ruleKey: rule.key,
+        hits: doc === 'MEMORY.md' ? Number(hitsMap[rawLine.trim()]) || 1 : 0,
+        protected: doc === 'MEMORY.md' && PROTECTED_RULE_PATTERN.test(text),
+      });
+    });
+    return entries;
+  }
+
+  readEpisodes(projects: ProjectRecord[] = [], limit: number = 200): MemoryEpisodeRecord[] {
+    const dir = path.join(this.baseDir, 'memory/episodes');
+    if (!fs.existsSync(dir)) return [];
+    const files = fs
+      .readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && entry.name.endsWith('.jsonl'))
+      .map((entry) => entry.name)
+      .sort();
+
+    const rows: MemoryEpisodeRecord[] = [];
+    for (const fileName of files) {
+      const fullPath = path.join(dir, fileName);
+      let raw = '';
+      try {
+        raw = fs.readFileSync(fullPath, 'utf8');
+      } catch {
+        continue;
+      }
+      const lines = raw.split(/\r?\n/);
+      lines.forEach((line, idx) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(trimmed) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        const at = typeof parsed.at === 'string' ? parsed.at : '';
+        const action = typeof parsed.action === 'string' ? parsed.action : 'add';
+        const doc = typeof parsed.doc === 'string' ? parsed.doc : 'MEMORY.md';
+        const scope = this.describeDocScope(doc, projects);
+        const rawSource = typeof parsed.source === 'string' ? parsed.source : '';
+        const inferredSource: MemoryEpisodeSource =
+          rawSource === 'strong' ||
+          rawSource === 'idle' ||
+          rawSource === 'feedback' ||
+          rawSource === 'manual' ||
+          rawSource === 'system'
+            ? rawSource
+            : action === 'clear' || action === 'edit' || action === 'delete' || action === 'cleanup' || action === 'reset'
+              ? 'manual'
+              : action === 'demote'
+                ? 'system'
+                : 'strong';
+        const rawText = typeof parsed.text === 'string' ? stripBulletPrefix(parsed.text) : undefined;
+        const rawPrev = typeof parsed.previous === 'string' ? stripBulletPrefix(parsed.previous) : undefined;
+        rows.push({
+          id: `${fileName}:${idx}`,
+          at: at || new Date(0).toISOString(),
+          action,
+          source: inferredSource,
+          doc,
+          tier: scope.tier,
+          group: scope.group,
+          scopeKey: scope.scopeKey,
+          scopeLabel: scope.scopeLabel,
+          kind:
+            parsed.kind === 'communication' ||
+            parsed.kind === 'engineering' ||
+            parsed.kind === 'mapping' ||
+            parsed.kind === 'pitfall'
+              ? parsed.kind
+              : undefined,
+          key: typeof parsed.key === 'string' ? parsed.key : undefined,
+          text: rawText,
+          previous: rawPrev,
+          threadId: typeof parsed.threadId === 'string' ? parsed.threadId : undefined,
+          taskId: typeof parsed.taskId === 'string' ? parsed.taskId : undefined,
+          fromDoc: typeof parsed.fromDoc === 'string' ? parsed.fromDoc : undefined,
+          toDoc: typeof parsed.toDoc === 'string' ? parsed.toDoc : undefined,
+        });
+      });
+    }
+
+    rows.sort((a, b) => {
+      const ta = Date.parse(a.at) || 0;
+      const tb = Date.parse(b.at) || 0;
+      if (tb !== ta) return tb - ta;
+      return b.id.localeCompare(a.id);
+    });
+    return limit > 0 ? rows.slice(0, limit) : rows;
+  }
+
+  getMemorySummary(projects: ProjectRecord[] = []): MemorySummaryStats {
+    const l0Markdown = this.readStartupMemoryMd();
+    const l0Bytes = Buffer.byteLength(l0Markdown, 'utf8');
+    const l0Entries = this.parseEntriesForDoc('MEMORY.md', projects);
+    let l1ProjectCount = 0;
+    let l1DomainCount = 0;
+    for (const doc of this.listMemoryFiles()) {
+      const count = this.parseEntriesForDoc(doc, projects).length;
+      if (doc.startsWith('memory/projects/')) l1ProjectCount += count;
+      else l1DomainCount += count;
+    }
+    const allEpisodes = this.readEpisodes(projects, 0);
+    const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    const recent7dEvents = allEpisodes.filter((ep) => (Date.parse(ep.at) || 0) >= sevenDaysAgo).length;
+    return {
+      l0Bytes,
+      l0MaxBytes: L0_MEMORY_BUDGET_BYTES,
+      l0Ratio: Math.min(1, Number((l0Bytes / L0_MEMORY_BUDGET_BYTES).toFixed(4))),
+      l0Count: l0Entries.length,
+      l1ProjectCount,
+      l1DomainCount,
+      totalRules: l0Entries.length + l1ProjectCount + l1DomainCount,
+      recent7dEvents,
+      totalEvents: allEpisodes.length,
+    };
+  }
+
+  getMemoryOverview(
+    projects: ProjectRecord[] = [],
+    options: { episodeLimit?: number } = {},
+  ): MemoryOverviewSnapshot {
+    const l0Markdown = this.readStartupMemoryMd();
+    const l0Bytes = Buffer.byteLength(l0Markdown, 'utf8');
+    const l0Entries = this.parseEntriesForDoc('MEMORY.md', projects);
+    const l1Projects: MemoryDocGroup[] = [];
+    const l1Domains: MemoryDocGroup[] = [];
+
+    for (const doc of this.listMemoryFiles()) {
+      const content = this.readDocument(doc);
+      const entries = this.parseEntriesForDoc(doc, projects);
+      if (entries.length === 0) continue;
+      const scope = this.describeDocScope(doc, projects);
+      const groupItem: MemoryDocGroup = {
+        doc,
+        tier: 'L1',
+        group: scope.group,
+        scopeKey: scope.scopeKey,
+        label: scope.scopeLabel,
+        projectId: scope.projectId,
+        bytes: Buffer.byteLength(content, 'utf8'),
+        entries,
+      };
+      if (scope.group === 'project') l1Projects.push(groupItem);
+      else l1Domains.push(groupItem);
+    }
+
+    const allEpisodes = this.readEpisodes(projects, 0);
+    const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    const recent7dEvents = allEpisodes.filter((ep) => (Date.parse(ep.at) || 0) >= sevenDaysAgo).length;
+    const l1ProjectCount = l1Projects.reduce((sum, g) => sum + g.entries.length, 0);
+    const l1DomainCount = l1Domains.reduce((sum, g) => sum + g.entries.length, 0);
+    const episodeLimit = options.episodeLimit ?? 200;
+
+    return {
+      summary: {
+        l0Bytes,
+        l0MaxBytes: L0_MEMORY_BUDGET_BYTES,
+        l0Ratio: Math.min(1, Number((l0Bytes / L0_MEMORY_BUDGET_BYTES).toFixed(4))),
+        l0Count: l0Entries.length,
+        l1ProjectCount,
+        l1DomainCount,
+        totalRules: l0Entries.length + l1ProjectCount + l1DomainCount,
+        recent7dEvents,
+        totalEvents: allEpisodes.length,
+      },
+      l0: {
+        doc: 'MEMORY.md',
+        bytes: l0Bytes,
+        maxBytes: L0_MEMORY_BUDGET_BYTES,
+        markdown: l0Markdown,
+        entries: l0Entries,
+      },
+      l1Projects,
+      l1Domains,
+      episodes: episodeLimit > 0 ? allEpisodes.slice(0, episodeLimit) : allEpisodes,
+    };
+  }
+
+  private resolveTargetLineIndex(lines: string[], lineIndex?: number, expectedText?: string): number {
+    const normalizedExpected = expectedText ? normalizeRuleCompare(expectedText) : '';
+    if (
+      typeof lineIndex === 'number' &&
+      Number.isInteger(lineIndex) &&
+      lineIndex >= 0 &&
+      lineIndex < lines.length &&
+      isBulletLine(lines[lineIndex]!)
+    ) {
+      if (!normalizedExpected || normalizeRuleCompare(lines[lineIndex]!) === normalizedExpected) {
+        return lineIndex;
+      }
+    }
+    if (normalizedExpected) {
+      return lines.findIndex(
+        (line) => isBulletLine(line) && normalizeRuleCompare(line) === normalizedExpected,
+      );
+    }
+    return -1;
+  }
+
+  addMemoryEntry(input: {
+    tier: MemoryTier;
+    group?: MemoryGroup;
+    scope?: string;
+    text: string;
+  }): Promise<{ doc: string; text: string; changed: boolean }> {
+    return this.enqueue(async () => {
+      const cleanText = stripBulletPrefix(String(input.text ?? ''));
+      if (!cleanText || cleanText.length < 2) {
+        throw new Error('记忆内容至少需要 2 个字符');
+      }
+      if (cleanText.length > 400) {
+        throw new Error('单条记忆不能超过 400 个字符');
+      }
+      const rule = describeRule(cleanText);
+      let doc = 'MEMORY.md';
+      if (input.tier === 'L1') {
+        if (input.group === 'project') {
+          const scope = String(input.scope ?? '').trim();
+          if (!scope) throw new Error('请选择或填写项目标识');
+          doc = projectDocFromScope(scope);
+        } else {
+          const slug = sanitizeDomainSlug(input.scope || topicFor(cleanText) || rule.kind);
+          doc = domainDoc(slug);
+        }
+      }
+      if (!isValidMemoryDocPath(doc)) {
+        throw new Error('非法的记忆文件路径');
+      }
+      const changed = await this.mergeLine(doc, rule, 'add', { source: 'manual' });
+      return { doc, text: rule.text, changed };
+    });
+  }
+
+  updateMemoryEntry(input: {
+    doc: string;
+    lineIndex?: number;
+    previousText?: string;
+    text: string;
+  }): Promise<{ doc: string; previousText: string; text: string }> {
+    return this.enqueue(async () => {
+      if (!isValidMemoryDocPath(input.doc)) {
+        throw new Error('非法的记忆文件路径');
+      }
+      const cleanText = stripBulletPrefix(String(input.text ?? ''));
+      if (!cleanText || cleanText.length < 2) {
+        throw new Error('记忆内容至少需要 2 个字符');
+      }
+      if (cleanText.length > 400) {
+        throw new Error('单条记忆不能超过 400 个字符');
+      }
+      const lines = await this.lines(input.doc);
+      const idx = this.resolveTargetLineIndex(lines, input.lineIndex, input.previousText);
+      if (idx < 0) {
+        throw new Error('未找到对应的记忆条目，可能已被更新');
+      }
+      const oldRaw = lines[idx]!;
+      const oldText = stripBulletPrefix(oldRaw);
+      const newLine = '- ' + cleanText;
+      if (oldRaw === newLine) {
+        return { doc: input.doc, previousText: oldText, text: cleanText };
+      }
+      lines[idx] = newLine;
+      if (input.doc === 'MEMORY.md') {
+        const hits = this.db.getSetting<Record<string, number>>('memory.hits') ?? {};
+        hits[newLine] = (hits[oldRaw] ?? 1) + 1;
+        delete hits[oldRaw];
+        this.db.setSetting('memory.hits', hits);
+        await this.saveStartupMemory(lines.join('\n'), { source: 'manual' });
+      } else {
+        await this.persist(input.doc, lines.join('\n') + '\n');
+      }
+      await this.audit('edit', input.doc, describeRule(cleanText), oldRaw, { source: 'manual' });
+      return { doc: input.doc, previousText: oldText, text: cleanText };
+    });
+  }
+
+  deleteMemoryEntry(input: {
+    doc: string;
+    lineIndex?: number;
+    text?: string;
+  }): Promise<{ doc: string; deletedText: string }> {
+    return this.enqueue(async () => {
+      if (!isValidMemoryDocPath(input.doc)) {
+        throw new Error('非法的记忆文件路径');
+      }
+      const lines = await this.lines(input.doc);
+      const idx = this.resolveTargetLineIndex(lines, input.lineIndex, input.text);
+      if (idx < 0) {
+        throw new Error('未找到对应的记忆条目');
+      }
+      const oldRaw = lines[idx]!;
+      const oldText = stripBulletPrefix(oldRaw);
+      lines.splice(idx, 1);
+      if (input.doc === 'MEMORY.md') {
+        const hits = this.db.getSetting<Record<string, number>>('memory.hits') ?? {};
+        delete hits[oldRaw];
+        this.db.setSetting('memory.hits', hits);
+        const nextContent = lines.length ? lines.join('\n') + '\n' : '';
+        await this.persist('MEMORY.md', nextContent);
+      } else {
+        const nextContent = lines.some((l) => l.trim()) ? lines.join('\n') + '\n' : '';
+        await this.persist(input.doc, nextContent);
+      }
+      await this.audit('delete', input.doc, describeRule(oldText), oldRaw, { source: 'manual' });
+      return { doc: input.doc, deletedText: oldText };
+    });
+  }
+
+  moveMemoryEntry(input: {
+    doc: string;
+    lineIndex?: number;
+    text?: string;
+    targetTier: MemoryTier;
+    targetGroup?: 'project' | 'domain';
+    targetScope?: string;
+  }): Promise<{ fromDoc: string; toDoc: string; action: 'promote' | 'demote'; text: string }> {
+    return this.enqueue(async () => {
+      if (!isValidMemoryDocPath(input.doc)) {
+        throw new Error('非法的源记忆文件路径');
+      }
+      const sourceLines = await this.lines(input.doc);
+      const idx = this.resolveTargetLineIndex(sourceLines, input.lineIndex, input.text);
+      if (idx < 0) {
+        throw new Error('未找到对应的记忆条目');
+      }
+      const oldRaw = sourceLines[idx]!;
+      const cleanText = stripBulletPrefix(oldRaw);
+      const rule = describeRule(cleanText);
+
+      let toDoc: string;
+      let action: 'promote' | 'demote';
+      if (input.targetTier === 'L0') {
+        if (input.doc === 'MEMORY.md') {
+          throw new Error('该条目已在 L0 全局铁律中');
+        }
+        toDoc = 'MEMORY.md';
+        action = 'promote';
+      } else {
+        if (input.targetGroup === 'project' && input.targetScope?.trim()) {
+          toDoc = projectDocFromScope(input.targetScope);
+        } else {
+          const slug = sanitizeDomainSlug(input.targetScope || topicFor(cleanText) || rule.kind);
+          toDoc = domainDoc(slug);
+        }
+        if (toDoc === input.doc) {
+          throw new Error('目标分层与当前位置相同');
+        }
+        action = 'demote';
+      }
+
+      if (!isValidMemoryDocPath(toDoc)) {
+        throw new Error('非法的目标记忆文件路径');
+      }
+
+      // Remove from source doc
+      sourceLines.splice(idx, 1);
+      if (input.doc === 'MEMORY.md') {
+        const hits = this.db.getSetting<Record<string, number>>('memory.hits') ?? {};
+        delete hits[oldRaw];
+        this.db.setSetting('memory.hits', hits);
+        await this.persist('MEMORY.md', sourceLines.length ? sourceLines.join('\n') + '\n' : '');
+      } else {
+        await this.persist(
+          input.doc,
+          sourceLines.some((l) => l.trim()) ? sourceLines.join('\n') + '\n' : '',
+        );
+      }
+
+      // Add to destination doc
+      const destLines = await this.lines(toDoc);
+      const newLine = '- ' + rule.text;
+      const dupIdx = destLines.findIndex(
+        (line) => isBulletLine(line) && normalizeRuleCompare(line) === normalizeRuleCompare(rule.text),
+      );
+      if (dupIdx >= 0) {
+        destLines.splice(dupIdx, 1);
+      }
+      destLines.push(newLine);
+
+      if (toDoc === 'MEMORY.md') {
+        const hits = this.db.getSetting<Record<string, number>>('memory.hits') ?? {};
+        const maxHits = Object.values(hits).reduce((m, v) => Math.max(m, Number(v) || 1), 1);
+        hits[newLine] = maxHits + 2;
+        this.db.setSetting('memory.hits', hits);
+        await this.saveStartupMemory(destLines.join('\n'), {
+          source: 'manual',
+          fromDoc: input.doc,
+          toDoc,
+        });
+      } else {
+        await this.persist(toDoc, destLines.join('\n') + '\n');
+      }
+
+      await this.audit(action, toDoc, rule, oldRaw, {
+        source: 'manual',
+        fromDoc: input.doc,
+        toDoc,
+      });
+
+      return { fromDoc: input.doc, toDoc, action, text: rule.text };
+    });
+  }
+
+  cleanupMemory(mode: 'noise' | 'reset_test'): Promise<{ removedCount: number; cleanedDocs: string[] }> {
+    return this.enqueue(async () => {
+      const allDocs = ['MEMORY.md', ...this.listMemoryFiles()];
+      const seenGlobal = new Set<string>();
+      const cleanedDocs: string[] = [];
+      let removedCount = 0;
+
+      for (const doc of allDocs) {
+        const lines = await this.lines(doc);
+        if (lines.length === 0) continue;
+
+        const isTestProjectFile =
+          mode === 'reset_test' &&
+          doc.startsWith('memory/projects/') &&
+          /(?:dva-bench|scratch|test|demo)/i.test(doc);
+
+        if (isTestProjectFile) {
+          const bulletCount = lines.filter((l) => isBulletLine(l)).length;
+          if (bulletCount > 0) {
+            removedCount += bulletCount;
+            cleanedDocs.push(doc);
+          }
+          await this.persist(doc, '');
+          continue;
+        }
+
+        const kept: string[] = [];
+        let docRemoved = 0;
+        for (const line of lines) {
+          if (!isBulletLine(line)) {
+            kept.push(line);
+            continue;
+          }
+          const text = stripBulletPrefix(line);
+          const norm = normalizeRuleCompare(text);
+          if (mode === 'noise') {
+            const isTiny = text.length < 3;
+            const isDup = seenGlobal.has(norm);
+            const isNoiseMarker = TEST_MEMORY_MARKER.test(text);
+            if (isTiny || isDup || isNoiseMarker) {
+              docRemoved += 1;
+              continue;
+            }
+            seenGlobal.add(norm);
+            kept.push(line);
+          } else {
+            // reset_test: only remove entries with test/bench/scratch markers
+            if (TEST_MEMORY_MARKER.test(text)) {
+              docRemoved += 1;
+              continue;
+            }
+            kept.push(line);
+          }
+        }
+
+        if (docRemoved > 0) {
+          removedCount += docRemoved;
+          cleanedDocs.push(doc);
+          if (doc === 'MEMORY.md') {
+            await this.persist('MEMORY.md', kept.length ? kept.join('\n') + '\n' : '');
+          } else {
+            await this.persist(doc, kept.some((l) => l.trim()) ? kept.join('\n') + '\n' : '');
+          }
+        }
+      }
+
+      if (removedCount > 0) {
+        const label =
+          mode === 'noise'
+            ? `清理 ${removedCount} 条重复或噪音记忆`
+            : `重置并移除 ${removedCount} 条测试记忆`;
+        await this.audit(
+          mode === 'noise' ? 'cleanup' : 'reset',
+          cleanedDocs[0] || 'MEMORY.md',
+          { kind: 'engineering', key: `governance:${mode}`, text: label },
+          undefined,
+          { source: 'manual' },
+        );
+      }
+
+      return { removedCount, cleanedDocs };
+    });
   }
 
   async appendStartupMemoryRule(ruleText: string): Promise<string> {

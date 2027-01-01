@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#faf9f5" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#191917" media="(prefers-color-scheme: dark)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>进化 · D.va</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" id="site-favicon-link" href="./favicon.png?v=black" type="image/png">
+  <link rel="apple-touch-icon" id="site-apple-icon-link" href="./favicon.png?v=black">
+  <link rel="stylesheet" href="./styles.css?v=51">
+  <link rel="stylesheet" href="./memory.css?v=51">
+</head>
+<body class="evo-page-body">
+  <div class="evo-shell">
+    <header class="evo-header">
+      <div class="evo-header-inner">
+        <div class="evo-header-left">
+          <button type="button" class="evo-back-btn" id="btn-memory-back" aria-label="返回对话">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10.25 3.25L5.5 8l4.75 4.75"></path>
+            </svg>
+            <span>返回</span>
+          </button>
+          <h1 class="evo-page-title">进化</h1>
+        </div>
+        <div class="evo-header-actions">
+          <button type="button" class="evo-icon-btn" id="btn-evo-refresh" aria-label="刷新记忆数据" title="刷新">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6"></path>
+              <path d="M13.5 2.75v2.9h-2.9"></path>
+            </svg>
+          </button>
+          <button type="button" class="btn-primary evo-compact-btn" id="btn-evo-quick-add">新增规则</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="evo-main" id="evo-main">
+      <div class="evo-container">
+        <div id="evo-banner" class="evo-banner" role="status" aria-live="polite" hidden></div>
+
+        <section id="evo-auth-gate" class="evo-empty-card" hidden>
+          <p class="evo-empty-title">请先登录 D.va</p>
+          <p class="evo-empty-desc">验证管理员会话后即可查看进化时间线与管理分层记忆。</p>
+          <a class="btn-primary evo-link-btn" id="evo-login-link" href="./?next=%2Fmemory">前往登录</a>
+        </section>
+
+        <div id="evo-workspace">
+          <!-- Top Overview Strip (3 Lightweight KPI Cards) -->
+          <section class="evo-overview-grid" aria-label="记忆概览">
+            <article class="evo-kpi-card">
+              <div class="evo-kpi-top">
+                <span class="evo-kpi-label">L0 容量水位</span>
+                <span class="evo-kpi-pct" id="kpi-l0-pct">0%</span>
+              </div>
+              <strong class="evo-kpi-value" id="kpi-l0-value">-- / 2 KB</strong>
+              <div class="evo-kpi-track" aria-hidden="true">
+                <div class="evo-kpi-fill" id="kpi-l0-fill" style="inline-size: 0%"></div>
+              </div>
+            </article>
+
+            <article class="evo-kpi-card">
+              <div class="evo-kpi-top">
+                <span class="evo-kpi-label">生效规则总数</span>
+              </div>
+              <strong class="evo-kpi-value" id="kpi-rules-value">--</strong>
+              <span class="evo-kpi-sub" id="kpi-rules-sub">L0 -- · 项目 -- · 领域 --</span>
+            </article>
+
+            <article class="evo-kpi-card">
+              <div class="evo-kpi-top">
+                <span class="evo-kpi-label">近 7 天进化</span>
+              </div>
+              <strong class="evo-kpi-value" id="kpi-7d-value">--</strong>
+              <span class="evo-kpi-sub" id="kpi-7d-sub">累计 -- 条记录</span>
+            </article>
+          </section>
+
+          <!-- 3 Core Tabs -->
+          <div class="evo-tabs-bar">
+            <div class="evo-tablist" role="tablist" focusgroup="tablist nomemory" aria-label="进化页面视图">
+              <button
+                type="button"
+                class="evo-tab"
+                id="tab-timeline"
+                role="tab"
+                aria-selected="true"
+                focusgroupstart
+                data-evo-tab="timeline"
+              >进化时间线</button>
+              <button
+                type="button"
+                class="evo-tab"
+                id="tab-library"
+                role="tab"
+                aria-selected="false"
+                data-evo-tab="library"
+              >分层记忆库</button>
+              <button
+                type="button"
+                class="evo-tab"
+                id="tab-governance"
+                role="tab"
+                aria-selected="false"
+                data-evo-tab="governance"
+              >规则编辑与治理</button>
+            </div>
+          </div>
+
+          <!-- Tab 1: Evolution Timeline -->
+          <section id="panel-timeline" role="tabpanel" aria-labelledby="tab-timeline" tabindex="0">
+            <div class="evo-panel-inner">
+              <div class="evo-filter-bar">
+                <div class="evo-chip-group" id="timeline-source-filters" role="group" aria-label="触发来源筛选">
+                  <button type="button" class="evo-filter-chip is-active" data-source-filter="all">全部来源</button>
+                  <button type="button" class="evo-filter-chip" data-source-filter="strong">强信号</button>
+                  <button type="button" class="evo-filter-chip" data-source-filter="idle">静默归纳</button>
+                  <button type="button" class="evo-filter-chip" data-source-filter="feedback">任务复盘</button>
+                  <button type="button" class="evo-filter-chip" data-source-filter="manual">手动治理</button>
+                </div>
+                <label class="evo-select-wrap">
+                  <span class="sr-only">按变更动作筛选</span>
+                  <select id="timeline-action-filter" class="evo-select">
+                    <option value="all">全部动作</option>
+                    <option value="add">新增</option>
+                    <option value="replace">覆盖</option>
+                    <option value="demote">降级</option>
+                    <option value="promote">升级</option>
+                    <option value="edit">编辑</option>
+                    <option value="delete">删除</option>
+                  </select>
+                </label>
+              </div>
+
+              <div id="evo-timeline-list" class="evo-timeline-list" aria-live="polite"></div>
+            </div>
+          </section>
+
+          <!-- Tab 2: Layered Memory Library -->
+          <section id="panel-library" role="tabpanel" aria-labelledby="tab-library" hidden>
+            <div class="evo-panel-inner">
+              <article class="evo-capacity-card">
+                <div class="evo-capacity-head">
+                  <div>
+                    <h2 class="evo-section-heading">L0 热记忆容量</h2>
+                    <p class="evo-capacity-meta" id="lib-l0-meta">-- / 2048 B · 每次路由零延迟常驻</p>
+                  </div>
+                  <span class="evo-health-badge" id="lib-l0-health">健康</span>
+                </div>
+                <div class="evo-capacity-bar-wrap">
+                  <progress id="lib-l0-progress" class="sr-only" value="0" max="2048">0%</progress>
+                  <div class="evo-capacity-track" aria-hidden="true">
+                    <div class="evo-capacity-fill" id="lib-l0-fill" style="inline-size: 0%"></div>
+                  </div>
+                </div>
+              </article>
+
+              <div class="evo-search-toolbar">
+                <label class="evo-search-box" for="lib-search-input">
+                  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="7.2" cy="7.2" r="4.8"></circle>
+                    <path d="M13.5 13.5l-2.9-2.9"></path>
+                  </svg>
+                  <input
+                    type="search"
+                    id="lib-search-input"
+                    class="evo-search-input"
+                    placeholder="按关键词或项目检索记忆…"
+                    autocomplete="off"
+                  >
+                </label>
+                <div class="evo-chip-group" id="lib-tag-filters" role="group" aria-label="分组与项目标签筛选"></div>
+              </div>
+
+              <div id="lib-groups-container" class="evo-groups-stack"></div>
+            </div>
+          </section>
+
+          <!-- Tab 3: Rule Editing & Governance -->
+          <section id="panel-governance" role="tabpanel" aria-labelledby="tab-governance" hidden>
+            <div class="evo-panel-inner">
+              <!-- Add New Rule Form -->
+              <article class="evo-card" id="gov-add-card">
+                <h2 class="evo-section-heading">新增记忆规则</h2>
+                <form id="gov-add-form" class="evo-add-form">
+                  <div class="evo-add-row">
+                    <div class="evo-segmented" id="gov-tier-selector" role="radiogroup" aria-label="目标分层">
+                      <button type="button" class="evo-seg-btn is-active" role="radio" aria-checked="true" data-add-target="l0">L0 全局铁律</button>
+                      <button type="button" class="evo-seg-btn" role="radio" aria-checked="false" data-add-target="l1_project">L1 项目规范</button>
+                      <button type="button" class="evo-seg-btn" role="radio" aria-checked="false" data-add-target="l1_domain">L1 领域规范</button>
+                    </div>
+
+                    <div id="gov-scope-project-wrap" class="evo-scope-field" hidden>
+                      <label class="sr-only" for="gov-project-scope">项目标识</label>
+                      <input
+                        type="text"
+                        id="gov-project-scope"
+                        list="gov-project-datalist"
+                        class="evo-text-input"
+                        placeholder="选择或输入项目，如 air:dva"
+                      >
+                      <datalist id="gov-project-datalist"></datalist>
+                    </div>
+
+                    <div id="gov-scope-domain-wrap" class="evo-scope-field" hidden>
+                      <label class="sr-only" for="gov-domain-scope">领域主题</label>
+                      <select id="gov-domain-scope" class="evo-select">
+                        <option value="engineering">工程规范</option>
+                        <option value="communication">沟通偏好</option>
+                        <option value="frontend">前端界面</option>
+                        <option value="git">Git 与分支</option>
+                        <option value="deploy">部署与发布</option>
+                        <option value="testing">测试与验收</option>
+                        <option value="html">HTML 报告</option>
+                        <option value="network">网络与代理</option>
+                        <option value="pitfall">避坑指南</option>
+                        <option value="mapping">映射与环境</option>
+                        <option value="typescript">TypeScript</option>
+                        <option value="python">Python</option>
+                        <option value="golang">Go</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <label class="sr-only" for="gov-rule-text">记忆规则内容</label>
+                  <textarea
+                    id="gov-rule-text"
+                    class="evo-textarea"
+                    rows="2"
+                    maxlength="400"
+                    placeholder="输入一条清晰、可长期生效的规则，例如：前端改版后必须在 Web 与 H5 双端实测验收"
+                    required
+                  ></textarea>
+
+                  <div class="evo-form-footer">
+                    <span id="gov-add-feedback" class="evo-inline-hint" role="status" aria-live="polite"></span>
+                    <button type="submit" class="btn-primary evo-compact-btn" id="btn-gov-add-submit">添加记忆</button>
+                  </div>
+                </form>
+              </article>
+
+              <!-- Direct Card Governance List -->
+              <section class="evo-gov-section">
+                <div class="evo-section-bar">
+                  <h2 class="evo-section-heading">规则卡片管理</h2>
+                  <div class="evo-chip-group" id="gov-tier-filters" role="group" aria-label="按层级筛选规则">
+                    <button type="button" class="evo-filter-chip is-active" data-gov-filter="all">全部</button>
+                    <button type="button" class="evo-filter-chip" data-gov-filter="l0">L0 全局</button>
+                    <button type="button" class="evo-filter-chip" data-gov-filter="project">L1 项目</button>
+                    <button type="button" class="evo-filter-chip" data-gov-filter="domain">L1 领域</button>
+                  </div>
+                </div>
+                <div id="gov-entries-list" class="evo-gov-list"></div>
+              </section>
+
+              <!-- Hygiene & Destructive Maintenance Actions -->
+              <section class="evo-card evo-hygiene-card" aria-label="清理与治理">
+                <h2 class="evo-section-heading">噪音清理与测试重置</h2>
+                <div class="evo-hygiene-grid">
+                  <div class="evo-hygiene-item">
+                    <div class="evo-hygiene-text">
+                      <strong>清理噪音记忆</strong>
+                      <p>去重 L0/L1 重复条目，清除过短碎片与测试标记项。</p>
+                    </div>
+                    <button type="button" class="btn-secondary evo-compact-btn" id="btn-cleanup-noise">清理噪音</button>
+                  </div>
+
+                  <div class="evo-hygiene-item">
+                    <div class="evo-hygiene-text">
+                      <strong>重置测试记忆</strong>
+                      <p>移除沙箱、演练与测试项目遗留规则，保留正式业务记忆。</p>
+                    </div>
+                    <button type="button" class="btn-danger evo-compact-btn" id="btn-reset-test-memory">重置测试记忆</button>
+                  </div>
+                </div>
+              </section>
+
+              <!-- Raw L0 Markdown Disclosure -->
+              <details class="evo-raw-fold" id="gov-raw-fold">
+                <summary class="evo-raw-summary">查看 L0 原始 MEMORY.md</summary>
+                <div class="evo-raw-body">
+                  <label class="sr-only" for="gov-raw-l0-editor">L0 原始 Markdown</label>
+                  <textarea id="gov-raw-l0-editor" class="code-textarea evo-raw-textarea" rows="8"></textarea>
+                  <div class="evo-form-footer">
+                    <span id="gov-raw-feedback" class="evo-inline-hint" role="status" aria-live="polite"></span>
+                    <button type="button" class="btn-secondary evo-compact-btn" id="btn-gov-save-raw">保存原始文件</button>
+                  </div>
+                </div>
+              </details>
+            </div>
+          </section>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- Two-Step Confirmation Dialog (Modern Web Guidance Native Modal) -->
+  <dialog id="evo-confirm-dialog" closedby="any" aria-labelledby="evo-confirm-title" class="modal-dialog evo-confirm-modal">
+    <div class="modal-header">
+      <h1 id="evo-confirm-title">确认操作</h1>
+    </div>
+    <div class="modal-body">
+      <p id="evo-confirm-desc" class="evo-confirm-desc"></p>
+    </div>
+    <div class="modal-footer">
+      <form method="dialog" class="evo-dialog-actions">
+        <button type="submit" value="cancel" class="btn-ghost" autofocus>取消</button>
+        <button type="submit" value="confirm" class="btn-danger" id="btn-evo-confirm-ok">确认执行</button>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- Demote L0 -> L1 Scope Picker Dialog -->
+  <dialog id="evo-demote-dialog" closedby="any" aria-labelledby="evo-demote-title" class="modal-dialog evo-confirm-modal">
+    <div class="modal-header">
+      <h1 id="evo-demote-title">降级至 L1</h1>
+    </div>
+    <form id="evo-demote-form" class="modal-body stack-list">
+      <p id="evo-demote-preview" class="evo-confirm-desc"></p>
+      <label class="evo-field-label">目标分组
+        <select id="evo-demote-group" class="evo-select">
+          <option value="domain">L1 领域规范</option>
+          <option value="project">L1 项目规范</option>
+        </select>
+      </label>
+      <label class="evo-field-label" id="evo-demote-domain-label">选择领域
+        <select id="evo-demote-domain" class="evo-select">
+          <option value="">自动按内容归类</option>
+          <option value="engineering">工程规范</option>
+          <option value="communication">沟通偏好</option>
+          <option value="frontend">前端界面</option>
+          <option value="git">Git 与分支</option>
+          <option value="deploy">部署与发布</option>
+          <option value="testing">测试与验收</option>
+          <option value="html">HTML 报告</option>
+          <option value="network">网络与代理</option>
+          <option value="pitfall">避坑指南</option>
+          <option value="mapping">映射与环境</option>
+        </select>
+      </label>
+      <label class="evo-field-label" id="evo-demote-project-label" hidden>项目标识
+        <input type="text" id="evo-demote-project" list="gov-project-datalist" class="evo-text-input" placeholder="如 air:dva">
+      </label>
+      <div class="evo-dialog-actions">
+        <button type="button" class="btn-ghost" id="btn-evo-demote-cancel">取消</button>
+        <button type="submit" class="btn-primary">确认降级</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="./assets/memory.js?v=51"></script>
+</body>
+</html>

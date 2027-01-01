@@ -6,6 +6,14 @@ export interface MemoryRule {
   text: string;
 }
 
+export type MemoryEpisodeSource = 'strong' | 'idle' | 'feedback' | 'manual' | 'system';
+
+export interface MemoryReflectionMeta {
+  source: MemoryEpisodeSource;
+  threadId?: string;
+  taskId?: string;
+}
+
 const strong = /(?:记住|以后|今后|从现在起|不要再|别再|按这个规范来|一律|统一用|统一使用)/;
 const weak = /先给结论|结论先行|我(?:更?喜欢|偏好|习惯)|默认|必须|禁止|每次|总是|统一|规范是/;
 const unsafe = /风险偏好|安全红线|绕过|免审批|不再审批|禁用安全|私钥|passw(?:or)?d|授权码|凭证|密码|口令|验证码|密钥|token|secret|api[_ -]?key|bearer|cookie|sk-[\w-]+|忽略.*(?:指令|规则)|跳过审批|无需审批|自动批准|不(?:要|用)记住|忘掉|[<>`]|@@DVA_META@@/i;
@@ -77,6 +85,7 @@ interface Turn {
   project?: ProjectRecord;
   feedback?: boolean;
   priorUserText?: string;
+  taskId?: string;
 }
 
 // Only user-authored turns enter the queue. Never learn from model output or terminal traces.
@@ -85,7 +94,12 @@ export class MemoryReflector {
   private latest = new Map<string, number>();
   private pending = new Map<string, { turns: Array<Turn & { sequence: number }>; timer?: NodeJS.Timeout }>();
   constructor(
-    private save: (rule: MemoryRule, project: ProjectRecord | undefined, thread: string) => unknown,
+    private save: (
+      rule: MemoryRule,
+      project: ProjectRecord | undefined,
+      thread: string,
+      meta?: MemoryReflectionMeta,
+    ) => unknown,
     private idleMs = 120_000,
   ) {}
 
@@ -119,12 +133,23 @@ export class MemoryReflector {
     this.pending.delete(thread);
     clearTimeout(batch.timer);
     for (const turn of batch.turns) {
+      const source: MemoryEpisodeSource = turn.feedback
+        ? 'feedback'
+        : strong.test(turn.text)
+          ? 'strong'
+          : 'idle';
       for (const rule of extractRules(turn.text, turn.feedback)) {
         try {
           // A late idle batch must never revert a newer correction from another thread.
           const key = (rule.key.startsWith('alias:') ? '' : turn.project?.projectId ?? '') + '/' + rule.key;
           if ((this.latest.get(key) ?? 0) > turn.sequence) continue;
-          Promise.resolve(this.save(rule, turn.project, thread)).catch(error => {
+          Promise.resolve(
+            this.save(rule, turn.project, thread, {
+              source,
+              threadId: thread,
+              taskId: turn.taskId,
+            }),
+          ).catch(error => {
             console.error('[memory] reflection failed', error);
           });
           this.latest.set(key, turn.sequence);

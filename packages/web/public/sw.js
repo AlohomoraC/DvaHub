@@ -1,5 +1,5 @@
-const CACHE_NAME = 'dva-web-v50';
-const SHELL_ASSETS = ['./', './styles.css?v=50', './assets/app.js?v=50', './assets/auth-card.js', './assets/qrcode.js', './assets/attachment-queue.js', './assets/task-progress.js', './assets/voice-client.js', './manifest.webmanifest', './favicon.png?v=black', './dva2.jpg'];
+const CACHE_NAME = 'dva-web-v51';
+const SHELL_ASSETS = ['./', './styles.css?v=51', './memory.css?v=51', './assets/app.js?v=51', './assets/memory.js?v=51', './assets/auth-card.js', './assets/qrcode.js', './assets/attachment-queue.js', './assets/task-progress.js', './assets/voice-client.js', './manifest.webmanifest', './favicon.png?v=black', './dva2.jpg'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
