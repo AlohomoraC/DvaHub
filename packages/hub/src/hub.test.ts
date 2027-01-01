@@ -379,6 +379,7 @@ describe('@dva/hub control plane', () => {
       body: JSON.stringify({ channel: 'web', inputModality: 'text', text: '记住：主站指 work-mac:core-service' }),
     });
     assert.equal(memRes.status, 200);
+    await hub.contextEngine.drain();
     assert.match(hub.contextEngine.readStartupMemoryMd(), /主站指 work-mac:core-service/);
 
     // FTS5 search

@@ -151,6 +151,7 @@ export interface ProviderStreamCallbacks {
 }
 
 export interface BrainRouteOptions {
+  memoryProject?: ProjectRecord;
   signal?: AbortSignal;
   recentMessages?: Array<{
     role: 'user' | 'assistant' | 'system';
@@ -857,6 +858,12 @@ export class DualTierBrain {
   private routerConfig: ModelEndpointConfig;
   private plannerConfig: ModelEndpointConfig;
   private providerProfiles: Partial<Record<BrainProviderKind, BrainProviderSavedProfile>> = {};
+  private relatedMemory: (text: string, project?: ProjectRecord) => string = () => '';
+
+  setRelatedMemoryProvider(fn: (text: string, project?: ProjectRecord) => string): void {
+    this.relatedMemory = fn;
+  }
+
   private startupMemoryProvider: () => string = () => '';
   private assistantPersonaProvider: () => AssistantPersonaSnapshot = () => ({
     name: 'D.va',
@@ -1661,6 +1668,10 @@ export class DualTierBrain {
     ];
 
     const aliasMatch = normalizeVoiceAliases(rawText, aliasEntries);
+    const target = envelope.explicitTargetProject ||
+      aliasMatch.matchedCustom.find(key => key.startsWith('project:'))?.slice(8);
+    const project = options.memoryProject ?? ctx.projects.find(p => p.projectId === target || p.name === target);
+    const related = this.relatedMemory(rawText, project);
 
     // Zero-wait deterministic fast path ONLY for exact global status button clicks & single-word approvals
     const isUnambiguousFastCommand =
@@ -1675,7 +1686,7 @@ export class DualTierBrain {
           envelope,
           ctx,
           explicitModality,
-          startupMemory,
+          [startupMemory, related].filter(Boolean).join('\n'),
           options,
         );
         if (options.signal?.aborted) {
@@ -1711,7 +1722,7 @@ export class DualTierBrain {
     project: ProjectRecord,
     availableAgents: AgentKind[],
   ): Promise<DagPlan> {
-    const startupMemory = this.startupMemoryProvider();
+    const startupMemory = [this.startupMemoryProvider(), this.relatedMemory(prompt, project)].filter(Boolean).join('\n');
     const persona = this.assistantPersonaProvider();
     const assistantName = (persona.name || 'D.va').trim() || 'D.va';
     const soulMd = (persona.soulMd || '').trim();
@@ -2455,6 +2466,12 @@ export class DualTierBrain {
    * Parses user-written alias rules from `MEMORY.md` such as:
    * "- 主站指 work-mac:core-service" or "- 主站 = core-service"
    */
+  memoryAliasProject(text: string, projects: ProjectRecord[]): ProjectRecord | undefined {
+    const aliases = this.parseMemoryAliases(this.startupMemoryProvider(), projects);
+    const matches = normalizeVoiceAliases(text, aliases).matchedCustom;
+    return matches.length === 1 ? projects.find(p => 'project:' + p.projectId === matches[0]) : undefined;
+  }
+
   private parseMemoryAliases(memoryMd: string, projects: ProjectRecord[]): AliasEntry[] {
     if (!memoryMd) return [];
     const entries: AliasEntry[] = [];

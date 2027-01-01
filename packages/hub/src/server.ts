@@ -49,6 +49,7 @@ import { ReplyModalityResolver } from './modality.js';
 import { VoiceRequestError, audioFormat, decodeClip, clipLimit } from './voice-http.js';
 import { VoiceEngine } from './voice-engine.js';
 import { FeishuLongConnAdapter } from './feishu-adapter.js';
+import { MemoryReflector, matchProject, extractRules } from './memory-reflector.js';
 import { FileFirstContextEngine } from './context-memory.js';
 import { NamedSseBroker } from './sse-broker.js';
 
@@ -356,6 +357,7 @@ export function assembleContextualTaskPrompt(input: ContextualTaskPromptInput): 
 
 export class DvaHubServer {
   public readonly db: HubDatabase;
+  private readonly reflector: MemoryReflector;
   public readonly contextEngine: FileFirstContextEngine;
   public readonly sseBroker: NamedSseBroker;
   public readonly brain: DualTierBrain;
@@ -408,6 +410,21 @@ export class DvaHubServer {
     const plannerCfg = persistedModels?.planner ?? options.config.models.planner;
 
     this.brain = new DualTierBrain(routerCfg, plannerCfg, persistedModels?.profiles);
+    this.reflector = new MemoryReflector(async (rule, project, threadId) => {
+      try {
+        const scope = await this.contextEngine.learn(rule, project);
+        if (scope) this.broadcastEvent({ type: 'memory.updated', scope });
+      } catch (error) {
+        console.error('[memory] reflection failed', error);
+        const message = this.db.addThreadMessage({
+          threadId, role: 'assistant', contentMd: '记忆更新异常，请检查记忆文件与日志。',
+          meta: { kind: 'error' },
+        });
+        this.broadcastEvent({ type: 'message.created', message });
+      }
+    });
+    this.brain.setRelatedMemoryProvider((text, project) =>
+      this.contextEngine.relevantMemory(text, project));
     this.brain.setStartupMemoryProvider(() => this.contextEngine.readStartupMemoryMd());
     this.brain.setAssistantPersonaProvider(() => ({
       name: this.getAssistantProfile().name,
@@ -504,9 +521,13 @@ export class DvaHubServer {
       this.interactionBus,
       broadcast,
     );
-    this.orchestrator.setProjectNotesReader((projectId) =>
-      this.contextEngine.readProjectAgentNotes(projectId),
-    );
+    this.orchestrator.setProjectNotesReader((projectId, prompt) => {
+      const project = this.db.getProject(projectId);
+      return [
+        this.contextEngine.readProjectAgentNotes(projectId),
+        this.contextEngine.relevantMemory(prompt, project ?? undefined),
+      ].filter(Boolean).join('\n\n') || null;
+    });
 
     this.feishu = new FeishuLongConnAdapter(
       options.config.channels.feishu,
@@ -635,6 +656,8 @@ export class DvaHubServer {
     await new Promise<void>((resolve) => {
       this.httpServer.close(() => resolve());
     });
+    this.reflector.close();
+    await this.contextEngine.drain();
     this.db.close();
   }
 
@@ -758,6 +781,19 @@ export class DvaHubServer {
         ? `请查看我上传的 ${publicAttachments.length} 张图片并帮我分析或给出建议。`
         : '');
 
+    const link = priorMessages.findLast(m => m.meta?.kind === 'task_link')?.meta?.taskId;
+    const taskId = envelope.replyToTaskId || (typeof link === 'string' ? link : null);
+    const linked = taskId ? this.db.getTask(taskId) : null;
+    const projects = this.db.listProjects();
+    const target = envelope.explicitTargetProject || (envelope.replyToTaskId ? linked?.projectId : undefined);
+    const priorUserText = priorMessages.findLast(m => m.role === 'user')?.contentMd;
+    const project = matchProject(text, projects, target) ??
+      this.brain.memoryAliasProject(text, projects) ??
+      (linked ? projects.find(p => p.projectId === linked.projectId)
+        : matchProject(priorUserText ?? '', projects));
+    const feedback = !!linked && ['done', 'failed', 'parked'].includes(linked.status);
+    this.reflector.observe(activeThreadId, { text, project, feedback, priorUserText });
+
     // Check explicit "记住：..." memory instruction before routing
     const explicitRule = this.contextEngine.extractExplicitRememberRule(text);
     if (explicitRule) {
@@ -765,9 +801,7 @@ export class DvaHubServer {
         const renamed = this.db.renameConversationTitle(activeThreadId, '更新个人偏好');
         if (renamed) this.broadcastEvent({ type: 'conversation.updated', conversation: renamed });
       }
-      this.contextEngine.appendStartupMemoryRule(explicitRule);
-      this.broadcastEvent({ type: 'memory.updated', scope: 'global' });
-      const ack = `已写入全局记忆：\n> ${explicitRule}`;
+      const ack = extractRules(text).length ? '已收到，将在后台整理记忆。' : '未保存，请提供不含敏感信息的长期规则。';
       const savedMsg = this.db.addThreadMessage({
         threadId: activeThreadId,
         role: 'assistant',
@@ -792,7 +826,7 @@ export class DvaHubServer {
         },
         outputModality: 'text_only',
         textReply: ack,
-        twoLineFallbackText: `【记忆已更新】\n${explicitRule}`,
+        twoLineFallbackText: ack,
         spokenText: null,
         task: null,
       };
@@ -837,7 +871,7 @@ export class DvaHubServer {
 
     const snapshot = {
       machines: this.db.listMachines(),
-      projects: this.db.listProjects(),
+      projects,
       recentTasks: this.db.listTasks(10),
       pendingInteractions: this.db.listPendingInteractions(),
     };
@@ -859,6 +893,7 @@ export class DvaHubServer {
     try {
       decision = await this.brain.route(enrichedEnvelope, snapshot, {
         signal,
+        memoryProject: project,
         recentMessages: priorMessages,
         clientInspections,
         attachments: effectiveBrainImages.length > 0 ? effectiveBrainImages : undefined,
@@ -2588,6 +2623,7 @@ export class DvaHubServer {
             await this.orchestrator.interruptTask(t.taskId, 'Conversation deleted').catch(() => undefined);
           }
         }
+        this.reflector.discard(conversationId);
         const deleted = this.db.deleteConversation(conversationId);
         for (const t of linkedTasks) {
           this.broadcastEvent({ type: 'task.deleted', taskId: t.taskId });
@@ -2615,6 +2651,7 @@ export class DvaHubServer {
           soulMd: this.contextEngine.readSoulMd(),
           customSouls: this.getCustomSouls(),
           memoryMd: this.contextEngine.readStartupMemoryMd(),
+          memoryFiles: this.contextEngine.listMemoryFiles(),
           projectNotes: this.contextEngine.listProjectNotes(),
         });
         return;
@@ -2699,9 +2736,23 @@ export class DvaHubServer {
         return;
       }
 
+      if ((method === 'GET' || method === 'DELETE') && pathname === '/api/v1/context/memory/file') {
+        const doc = url.searchParams.get('doc') ?? '';
+        if (!this.contextEngine.listMemoryFiles().includes(doc)) {
+          this.sendJson(res, 404, { error: '记忆文件不存在' });
+          return;
+        }
+        if (method === 'DELETE') {
+          await this.contextEngine.clearMemoryFile(doc);
+          this.broadcastEvent({ type: 'memory.updated', scope: doc });
+        }
+        this.sendJson(res, 200, { doc, markdown: this.contextEngine.readMemoryFile(doc) });
+        return;
+      }
+
       if (method === 'PUT' && pathname === '/api/v1/context/memory') {
         const body = await this.readJsonBody<{ markdown: string }>(req);
-        const saved = this.contextEngine.writeStartupMemoryMd(String(body.markdown ?? ''));
+        const saved = await this.contextEngine.writeStartupMemoryMd(String(body.markdown ?? ''));
         this.broadcastEvent({ type: 'memory.updated', scope: 'global' });
         this.sendJson(res, 200, { memoryMd: saved });
         return;

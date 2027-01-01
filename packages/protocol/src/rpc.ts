@@ -204,6 +204,7 @@ export interface TaskDispatchResult {
 }
 
 export interface TaskFollowupParams {
+  sharedAgentNotesMd?: string | null;
   taskId: string;
   sessionRefId: string;
   prompt: string;

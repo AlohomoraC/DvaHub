@@ -46,10 +46,23 @@ assistant:
 - **草稿预览、一键新增与显式启用**：进入 Web **「设置 → 记忆 → 灵魂设定」**，内置 `元气 D.va`、`毒舌贾维斯`、`摸鱼军师` 三套趣味预设模板，同时支持点击 **`+ 新增灵魂`** 保存与管理你自己的多套自定义灵魂模板（点击标签仅预览草稿，点击「设为当前生效」才真正切换上线）。
 - **API 读写**：`GET /api/v1/context/soul` 与 `PUT /api/v1/context/soul`（`{ "markdown": "..." }`）。
 
-### 2.3 三层 File-First 记忆体系
-1. **Layer 1 · 全局常驻记忆（`~/.dva/context/MEMORY.md`）**：`< 2KB` 高频偏好、设备/项目口语简称映射（例如 `- 公司电脑指 Pro，核心网关指 Pro:api-gateway`）。支持在聊天框直接输入 **`记住：前端样式任务优先交给 Antigravity`** 自动追加落盘，或在 Web `设置 → 记忆` 编辑。
-2. **Layer 2 · 项目共享笔记与本机避坑记忆**：Hub 侧按项目维护 `~/.dva/context/projects/<slug>/agent-notes.md`（对 `sensitive: true` 项目自动屏蔽）；客户端仓库本地维护 `<repo>/.dva/memory.md`（100% 不出本机）。
-3. **Layer 3 · 跨 Agent 当班交接单（`<repo>/.dva/handoff.md`）**：本机任意 Agent 跑完一轮任务后，`dva-node` 自动结合输出摘要与 `git diff --stat` 刷新 300~500 字交接单，下一轮切换另一个 Agent 处理同一项目时零割裂自动注入。
+### 2.3 Hub 分层记忆
+
+Hub 使用 `server.context_dir`，默认目录为 `~/.dva/context`。
+
+| 层级 | 文件 | 用途 |
+| --- | --- | --- |
+| L0 | `MEMORY.md` | 每次路由与问答载入。按 UTF-8 计数，最多 2047 字节。可在「设置 → 记忆」编辑。 |
+| L1 | `memory/projects/<编码后的项目 ID>.md` 和 `memory/domains/<主题>.md` | 按项目和主题匹配，随新工单和续单附带。项目 ID 包含机器标识，避免同名项目混用。 |
+| L2 | `memory/episodes/changes.jsonl` | 追加记录提炼变更和被覆盖的旧规则，暂不参与自动检索。 |
+
+输入「记住：主站指 air:dva」后，可以用「记住：主站分支默认用 feat」记录项目约定。强信号与完结任务反馈即时排队，普通会话静默两分钟后处理。规则提炼仅使用用户消息，不调用额外模型。相同规则重复出现会增加 L0 保留权重，超限时优先将低频条目移到 L1。启用记忆后请避免在偏好中写入凭证，关键词过滤无法识别所有敏感内容。
+
+通过 `GET /api/v1/context` 的 `memoryFiles` 获取 L1 文件名。将完整文件名作为经过 URL 编码的 `doc` 查询参数传给 `/api/v1/context/memory/file`，用 GET 查看、DELETE 清空。清空会同步更新搜索索引，保留变更日志。
+
+### 2.4 共享笔记与本机交接
+
+Hub 继续维护 `projects/<slug>/agent-notes.md`。客户端对 `sensitive: true` 项目屏蔽共享笔记和随单附带的 L1 内容。仓库内的 `.dva/memory.md` 与 `.dva/handoff.md` 仍由客户端本地维护，后者在任务结束后结合输出摘要与变更统计刷新，供后续 Agent 接手。
 
 ---
 

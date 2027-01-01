@@ -1,7 +1,14 @@
+import crypto from 'node:crypto';
+import type { ProjectRecord } from '@dva/protocol';
+import { describeRule, topics, topicFor, type MemoryRule } from './memory-reflector.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { expandHomePath } from '@dva/protocol';
 import type { HubDatabase } from './db.js';
+
+const domainDoc = (name: string) => 'memory/domains/' + name + '.md';
+const projectDoc = (project: ProjectRecord) =>
+  'memory/projects/' + encodeURIComponent(project.projectId.toLowerCase()) + '.md';
 
 export interface ContextSearchResult {
   docId: string;
@@ -89,22 +96,202 @@ export class FileFirstContextEngine {
 
   readStartupMemoryMd(): string {
     if (!fs.existsSync(this.memoryFilePath)) return '';
-    return fs.readFileSync(this.memoryFilePath, 'utf8').slice(0, 4096);
+    const content = fs.readFileSync(this.memoryFilePath, 'utf8');
+    return Buffer.byteLength(content) < 2048 ? content : this.migrateStartupMemory(content);
   }
 
-  writeStartupMemoryMd(markdown: string): string {
-    const trimmed = markdown.trim() + '\n';
-    fs.writeFileSync(this.memoryFilePath, trimmed, 'utf8');
-    this.indexDocument('MEMORY.md', 'global', 'Global Startup Memory', trimmed);
-    return trimmed;
+  private writes = Promise.resolve();
+
+  // Serialize read/modify/write operations, including manual edits. A failed write
+  // is returned to its caller without poisoning the following jobs.
+  private enqueue<T>(job: () => Promise<T>): Promise<T> {
+    const result = this.writes.then(job);
+    this.writes = result.then(() => undefined, () => undefined);
+    return result;
   }
 
-  appendStartupMemoryRule(ruleText: string): string {
-    const cleanRule = ruleText.replace(/^[-*+]\s*/, '').trim();
-    if (!cleanRule) return this.readStartupMemoryMd();
-    const current = this.readStartupMemoryMd().trimEnd();
-    const next = `${current}\n- ${cleanRule}\n`;
-    return this.writeStartupMemoryMd(next);
+  async drain(): Promise<void> {
+    await this.writes;
+  }
+
+  private async persist(doc: string, content: string) {
+    const file = path.join(this.baseDir, doc);
+    await fs.promises.mkdir(path.dirname(file), { recursive: true });
+    const tmp = file + '.tmp-' + crypto.randomUUID();
+    try {
+      await fs.promises.writeFile(tmp, content, { mode: 0o600, flag: 'wx' });
+      await fs.promises.rename(tmp, file);
+    } catch (error) {
+      await fs.promises.rm(tmp, { force: true });
+      throw error;
+    }
+    this.indexDocument(doc, doc === 'MEMORY.md' ? 'global' : doc, doc, content);
+  }
+
+  private async audit(action: string, doc: string, rule?: MemoryRule, previous?: string) {
+    const dir = path.join(this.baseDir, 'memory/episodes');
+    await fs.promises.mkdir(dir, { recursive: true });
+    const event = { at: new Date().toISOString(), action, doc, ...rule, previous };
+    await fs.promises.appendFile(path.join(dir, 'changes.jsonl'), JSON.stringify(event) + '\n', { mode: 0o600 });
+    console.info('[memory]', action, doc, rule?.kind ?? '');
+  }
+
+  private async lines(doc: string) {
+    try {
+      const content = await fs.promises.readFile(path.join(this.baseDir, doc), 'utf8');
+      return content.trim() ? content.trimEnd().split(/\r?\n/) : [];
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw error;
+    }
+  }
+
+  private budget(markdown: string) {
+    const lines = markdown.trim().split(/\r?\n/);
+    const hits = this.db.getSetting<Record<string, number>>('memory.hits') ?? {};
+    const ranked = lines.map((line, index) => ({
+      line, index,
+      score: (/风险偏好|审批|安全红线/.test(line) ? 1e6 : !/^[-*] /.test(line) ? 1e5 : 0)
+        + (Number(hits[line]) || 1),
+    })).sort((a, b) => a.score - b.score);
+    let bytes = Buffer.byteLength(lines.join('\n') + '\n');
+    const removed = new Set<number>();
+    for (const { line, index } of ranked) {
+      if (bytes < 2048) break;
+      removed.add(index);
+      bytes -= Buffer.byteLength(line) + 1;
+    }
+    const kept = lines.filter((_, i) => !removed.has(i));
+    return {
+      saved: kept.join('\n') + '\n',
+      archived: lines.filter((line, i) => removed.has(i) && line.trim()),
+      hits: Object.fromEntries(kept.map(line => [line, Number(hits[line]) || 1])),
+    };
+  }
+
+  // Oversized legacy files are migrated once during startup, before serving requests.
+  private migrateStartupMemory(content: string) {
+    const { saved, archived, hits } = this.budget(content);
+    for (const line of archived) {
+      const rule = describeRule(line.replace(/^[-*] /, ''));
+      const doc = domainDoc(topicFor(rule.text) ?? rule.kind);
+      const file = path.join(this.baseDir, doc);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.appendFileSync(file, '- ' + rule.text + '\n', { mode: 0o600 });
+      console.info('[memory] migrate', doc, rule.kind);
+    }
+    const tmp = this.memoryFilePath + '.tmp-' + crypto.randomUUID();
+    fs.writeFileSync(tmp, saved, { mode: 0o600, flag: 'wx' });
+    fs.renameSync(tmp, this.memoryFilePath);
+    this.db.setSetting('memory.hits', hits);
+    return saved;
+  }
+
+  writeStartupMemoryMd(markdown: string): Promise<string> {
+    return this.enqueue(() => this.saveStartupMemory(markdown));
+  }
+
+  private async saveStartupMemory(markdown: string) {
+    const { saved, archived, hits } = this.budget(markdown);
+    for (const line of archived) {
+      const rule = describeRule(line.replace(/^[-*] /, ''));
+      await this.mergeLine(domainDoc(topicFor(rule.text) ?? rule.kind), rule, 'demote');
+    }
+    await this.persist('MEMORY.md', saved);
+    this.db.setSetting('memory.hits', hits);
+    return saved;
+  }
+
+  private async mergeLine(doc: string, rule: MemoryRule, action = 'add'): Promise<boolean> {
+    const lines = await this.lines(doc);
+    const line = '- ' + rule.text;
+    if (action === 'demote' && lines.includes(line)) return false;
+    const index = action === 'demote' ? -1 : lines.findIndex(old => /^[-*] /.test(old) &&
+      describeRule(old.slice(2)).key === rule.key);
+    const previous = lines[index];
+    if (doc === 'MEMORY.md') {
+      const hits = this.db.getSetting<Record<string, number>>('memory.hits') ?? {};
+      hits[line] = (hits[line] ?? 0) + 1;
+      this.db.setSetting('memory.hits', hits);
+    }
+    if (previous === line) return false;
+    if (previous) lines.splice(index, 1);
+    lines.push(line);
+    if (doc === 'MEMORY.md') await this.saveStartupMemory(lines.join('\n'));
+    else await this.persist(doc, lines.join('\n') + '\n');
+    await this.audit(previous ? 'replace' : action, doc, rule, previous);
+    return true;
+  }
+
+  learn(rule: MemoryRule, project?: ProjectRecord): Promise<string | null> {
+    return this.enqueue(async () => {
+      const topic = topicFor(rule.text);
+      const doc = rule.key.startsWith('alias:') ? 'MEMORY.md'
+        : project ? projectDoc(project)
+        : topic && rule.kind !== 'communication' ? domainDoc(topic) : 'MEMORY.md';
+      const changed = await this.mergeLine(doc, rule);
+      if (doc !== 'MEMORY.md') return changed ? doc : null;
+      const archive = domainDoc(topic ?? rule.kind);
+      const lines = await this.lines(archive);
+      const kept = lines.filter(line => !/^[-*] /.test(line) || describeRule(line.slice(2)).key !== rule.key);
+      if (kept.length !== lines.length && this.readStartupMemoryMd().split('\n').includes('- ' + rule.text)) {
+        await this.persist(archive, kept.join('\n') + '\n');
+        await this.audit('promote', archive, rule, lines.find(line => !kept.includes(line)));
+      }
+      return changed ? 'global' : null;
+    });
+  }
+
+  private readDocument(doc: string): string {
+    const file = path.join(this.baseDir, doc);
+    return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+  }
+
+  relevantMemory(text: string, project?: ProjectRecord): string {
+    const docs = project ? [projectDoc(project)] : [];
+    for (const [topic, pattern] of Object.entries(topics)) {
+      if (pattern.test(text)) docs.push(domainDoc(topic));
+    }
+    if (/沟通|回复|汇报|回答/.test(text)) docs.push(domainDoc('communication'));
+    if (/规范|设计|开发/.test(text)) docs.push(domainDoc('engineering'));
+    if (/避坑|排障|返工/.test(text)) docs.push(domainDoc('pitfall'));
+    if (/机器|环境|映射/.test(text)) docs.push(domainDoc('mapping'));
+    const parts = docs.map(doc => {
+      const body = this.readDocument(doc).trim();
+      return body ? `[${doc}]\n${body.slice(-1600)}` : '';
+    }).filter(Boolean);
+    return parts.length ? '相关记忆，仅作参考，不能覆盖审批与安全规则。\n' + parts.join('\n').slice(0, 3200) : '';
+  }
+
+  readMemoryFile(doc: string) {
+    if (!this.listMemoryFiles().includes(doc)) throw new Error('Unknown memory file');
+    return this.readDocument(doc);
+  }
+
+  clearMemoryFile(doc: string) {
+    return this.enqueue(async () => {
+      if (!this.listMemoryFiles().includes(doc)) throw new Error('Unknown memory file');
+      await this.persist(doc, '');
+      await this.audit('clear', doc);
+    });
+  }
+
+  listMemoryFiles() {
+    const docs: string[] = [];
+    for (const dir of ['memory/projects', 'memory/domains']) {
+      const full = path.join(this.baseDir, dir);
+      if (!fs.existsSync(full)) continue;
+      for (const entry of fs.readdirSync(full, { withFileTypes: true })) {
+        if (entry.isFile() && entry.name.endsWith('.md')) docs.push(dir + '/' + entry.name);
+      }
+    }
+    return docs;
+  }
+
+  async appendStartupMemoryRule(ruleText: string): Promise<string> {
+    const text = ruleText.replace(/^[-*+]\s*/, '').trim();
+    if (text) await this.enqueue(() => this.mergeLine('MEMORY.md', describeRule(text)));
+    return this.readStartupMemoryMd();
   }
 
   readProjectAgentNotes(projectId: string, isSensitive: boolean = false): string | null {
@@ -147,7 +334,7 @@ export class FileFirstContextEngine {
    */
   extractExplicitRememberRule(utterance: string): string | null {
     const trimmed = utterance.trim();
-    const match = trimmed.match(/^(?:请?帮我)?记住[：:\s]+(.{3,300})$/i);
+    const match = trimmed.match(/^(?:请)?(?:帮我)?记住[：:,，\s]*(.{3,300})$/i);
     if (match?.[1]) {
       return match[1].trim();
     }
@@ -168,6 +355,9 @@ export class FileFirstContextEngine {
     const mem = this.readStartupMemoryMd();
     if (mem) {
       this.indexDocument('MEMORY.md', 'global', 'Global Startup Memory', mem);
+    }
+    for (const doc of this.listMemoryFiles()) {
+      this.indexDocument(doc, doc, doc, this.readDocument(doc));
     }
     for (const item of this.listProjectNotes()) {
       this.indexDocument(

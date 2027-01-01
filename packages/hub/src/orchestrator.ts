@@ -37,7 +37,7 @@ export function smartTaskTitle(rawPrompt: string, explicitTitle?: string): strin
  */
 export class TaskOrchestrator {
   private readonly completionListeners = new Set<AsyncCompletionListener>();
-  private projectNotesReader: (projectId: string) => string | null = () => null;
+  private projectNotesReader: (projectId: string, prompt: string) => string | null = () => null;
 
   constructor(
     private readonly db: HubDatabase,
@@ -61,7 +61,7 @@ export class TaskOrchestrator {
     return () => this.completionListeners.delete(listener);
   }
 
-  setProjectNotesReader(fn: (projectId: string) => string | null): void {
+  setProjectNotesReader(fn: (projectId: string, prompt: string) => string | null): void {
     this.projectNotesReader = fn;
   }
 
@@ -448,6 +448,7 @@ export class TaskOrchestrator {
         prompt: input.prompt,
         mode: plan.followupMode === 'new' ? 'resume' : plan.followupMode,
         source: input.sourceChannel,
+        sharedAgentNotesMd: this.projectNotesReader(project.projectId, input.prompt),
         contractUpdateMd: input.contractUpdateMd,
         projectId: project.projectId,
         projectLocalId,
@@ -824,7 +825,7 @@ export class TaskOrchestrator {
       title: task.title,
       prompt: overridePrompt ?? task.prompt ?? task.title,
       sharedContractMd: task.sharedContractMd ?? null,
-      sharedAgentNotesMd: this.projectNotesReader(project.projectId),
+      sharedAgentNotesMd: this.projectNotesReader(project.projectId, overridePrompt ?? task.prompt ?? task.title),
       source: task.sourceChannel,
       readOnly: task.sourceChannel === 'car' && /排查|看看|查询|检查|回测/.test(task.prompt ?? task.title),
       forceWorktree,

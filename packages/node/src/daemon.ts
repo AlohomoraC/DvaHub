@@ -1005,6 +1005,9 @@ export class DvaNodeDaemon {
     const driver = this.resolveDriver(existing.agentKind, existing.projectConfig.default_agent);
     let targetRuntime = existing;
 
+    if (params.sharedAgentNotesMd !== undefined) {
+      existing.sharedAgentNotesMd = existing.projectConfig.sensitive ? null : params.sharedAgentNotesMd;
+    }
     if (params.contractUpdateMd) {
       existing.sharedContractMd = params.contractUpdateMd;
       this.coordinator.writeSharedContract(existing.workspace.cwd, params.contractUpdateMd);

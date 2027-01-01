@@ -195,8 +195,13 @@ describe('D.va Mandatory Isolated Acceptance Benchcase Suite (BC-01 .. BC-08)', 
   }
 
   it('BC-01 & BC-02: streams multi-chunk SSE deltas without @@DVA_META@@ leakage, handles plain LLM chat without misrouting to tasks, auto-names <=8 chars, preserves multi-chat history & tracks device source', async () => {
+    await hub.contextEngine.learn({ kind: 'engineering', key: 'html', text: 'HTML 报告统一交付至测试站' });
+    const requests: string[] = [];
     let llmCallCount = 0;
     mockLlmServer = http.createServer((_req, res) => {
+      let body = '';
+      _req.setEncoding('utf8').on('data', chunk => { body += chunk; });
+      _req.on('end', () => requests.push(body));
       llmCallCount++;
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
@@ -287,10 +292,12 @@ describe('D.va Mandatory Isolated Acceptance Benchcase Suite (BC-01 .. BC-08)', 
         sourceDeviceId: 'ios-iphone16pro',
         conversationId: 'conv_bench_a',
         inputModality: 'text',
-        text: '和我聊聊跨端架构设计方案',
+        text: '和我聊聊 HTML 跨端架构设计方案',
       }),
     });
     assert.equal(r1.status, 200);
+    assert.match(requests[0]!, /汇报偏好/);
+    assert.match(requests[0]!, /交付至测试站/);
     const out1 = (await r1.json()) as { textReply: string; conversationId: string };
     assert.equal(out1.conversationId, 'conv_bench_a');
     assert.equal(out1.textReply.includes('@@DVA_META@@'), false);
@@ -314,6 +321,7 @@ describe('D.va Mandatory Isolated Acceptance Benchcase Suite (BC-01 .. BC-08)', 
       }),
     });
     assert.equal(rPlain.status, 200);
+    assert.doesNotMatch(requests[1]!, /交付至测试站/);
     const outPlain = (await rPlain.json()) as { intent: string; textReply: string; task: unknown };
     assert.equal(outPlain.intent, 'chat');
     assert.equal(outPlain.textReply, '验收通过');
@@ -487,6 +495,8 @@ describe('D.va Mandatory Isolated Acceptance Benchcase Suite (BC-01 .. BC-08)', 
 
     daemon = await startBenchDaemon(codexDriver);
 
+    const project = hub.db.getProject('bench-mac:dva-bench-app')!;
+    await hub.contextEngine.learn({ kind: 'engineering', key: '分支', text: '分支默认用旧前缀' }, project);
     // 1. Initial task dispatch fails on Attempt 1 (also verifies <=10-char task title & originConversationId mapping)
     hub.db.upsertConversation({
       conversationId: 'conv_origin_demo',
@@ -521,6 +531,8 @@ describe('D.va Mandatory Isolated Acceptance Benchcase Suite (BC-01 .. BC-08)', 
     assert.equal(pushTitleTask.originConversationId, 'conv_origin_demo');
 
     await waitFor(() => hub.db.getTask(task.taskId)?.status === 'failed');
+    assert.match(codexDriver.turns[0]!.sharedAgentNotesMd ?? '', /旧前缀/);
+    await hub.contextEngine.learn({ kind: 'engineering', key: '分支', text: '分支默认用新前缀' }, project);
     const failedTask = hub.db.getTask(task.taskId)!;
     assert.equal(failedTask.diffStat?.filesChanged ?? 0, 0, 'Pre-existing dirty README.md must not be attributed to failed task');
 
@@ -551,6 +563,8 @@ describe('D.va Mandatory Isolated Acceptance Benchcase Suite (BC-01 .. BC-08)', 
 
     // Verify rehydrated driver turn received `mode: 'new'` (since attempt 1 never established native thread) + original task prompt!
     const recoveryTurn = codexDriver.turns[codexDriver.turns.length - 1]!;
+    assert.match(recoveryTurn.sharedAgentNotesMd ?? '', /新前缀/);
+    assert.doesNotMatch(recoveryTurn.sharedAgentNotesMd ?? '', /旧前缀/);
     assert.equal(recoveryTurn.mode, 'new');
     assert.match(recoveryTurn.prompt, /docs\/QUICKSTART\.md/);
     assert.match(recoveryTurn.prompt, /不要提交 git commit/);
