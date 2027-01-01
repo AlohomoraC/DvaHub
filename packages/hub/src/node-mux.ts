@@ -57,6 +57,8 @@ export class NodeMultiplexer {
   private readonly externalWatchRefs = new Map<string, number>();
   private readonly sessionToMachine = new Map<string, string>();
   private heartbeatTimer: NodeJS.Timeout | null = null;
+  authEvent?: (machineId: string, event: import('@dva/protocol').AuthEvent) => void;
+  authOffline?: (machineId: string) => void;
   private handlers: NodeEventHandlers | null = null;
   private streamChunkForwarder: ((chunk: StreamChunkParams) => void) | null = null;
 
@@ -153,6 +155,7 @@ export class NodeMultiplexer {
         return;
       }
 
+      if (authenticatedMachineId && this.nodes.get(authenticatedMachineId)?.ws !== ws) return;
       if (isRpcRequest(msg)) {
         if (msg.method === 'node.hello') {
           const params = msg.params as NodeHelloParams;
@@ -374,6 +377,7 @@ export class NodeMultiplexer {
 
     const prev = this.nodes.get(params.machineId);
     if (prev && prev.ws !== ws) {
+      this.authOffline?.(params.machineId);
       prev.ws.close(4000, 'Replaced by newer connection');
     }
 
@@ -499,6 +503,10 @@ export class NodeMultiplexer {
     const compliant = Boolean(machine?.dataCompliance);
 
     switch (method) {
+      case 'auth.challenge':
+      case 'auth.result':
+        this.authEvent?.(machineId, params as import('@dva/protocol').AuthEvent);
+        return;
       case 'event.milestone':
         await this.handlers.onMilestone(machineId, params as EventMilestoneParams);
         break;
@@ -565,6 +573,7 @@ export class NodeMultiplexer {
       pending.reject(new Error(`Machine ${machineId} disconnected`));
     }
     this.nodes.delete(machineId);
+    this.authOffline?.(machineId);
 
     const updated = this.db.setMachineStatus(machineId, 'offline');
     if (updated) {

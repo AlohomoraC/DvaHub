@@ -60,6 +60,7 @@ export interface DriverHealthReport {
 }
 
 export interface AgentDriver {
+  startAuth?(context: import('./auth.js').AuthContext): Promise<boolean>;
   readonly supportsIsolatedRetry?: boolean;
   readonly agentKind: AgentKind;
   getDescriptor(): Promise<DriverCapabilityDescriptor>;

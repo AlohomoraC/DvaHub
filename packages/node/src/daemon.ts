@@ -1,3 +1,5 @@
+import { ClientAuth } from './auth-relay.js';
+import type { AuthStart, AuthSubmission } from '@dva/protocol';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -153,6 +155,9 @@ export class DvaNodeDaemon {
   public readonly policyEngine: LocalPolicyEngine;
 
   private readonly bootId = crypto.randomUUID();
+  private authRelay = new ClientAuth(event => {
+    this.sendNotificationToHub('challenge' in event ? 'auth.challenge' : 'auth.result', event);
+  });
   private ws: WebSocket | null = null;
   private stopped = false;
   private reconnectTimer: NodeJS.Timeout | null = null;
@@ -485,6 +490,7 @@ export class DvaNodeDaemon {
     }
     this.pendingHubRequests.clear();
 
+    this.authRelay.close();
     if (this.ws) {
       this.ws.terminate();
       this.ws = null;
@@ -568,6 +574,7 @@ export class DvaNodeDaemon {
       });
 
       ws.on('close', (code) => {
+        if (this.ws === ws) this.authRelay.close();
         clearClientPing();
         if (!settled) {
           settled = true;
@@ -612,7 +619,7 @@ export class DvaNodeDaemon {
   private async sendNodeHello(): Promise<NodeHelloResult> {
     const descriptors: DriverCapabilityDescriptor[] = [];
     for (const drv of this.drivers.values()) {
-      descriptors.push(await drv.getDescriptor());
+      descriptors.push({ ...await drv.getDescriptor(), supportsAuth: !!drv.startAuth });
     }
     for (const extDesc of this.externalHost.listConnectedDescriptors()) {
       if (!descriptors.some((d) => d.agentKind === extDesc.agentKind)) {
@@ -719,6 +726,15 @@ export class DvaNodeDaemon {
 
   private async dispatchHubRequest(method: string, params: unknown): Promise<unknown> {
     switch (method) {
+      case 'auth.start': {
+        const request = params as AuthStart;
+        return this.authRelay.start(request, this.drivers.get(request.agentKind));
+      }
+      case 'auth.submit':
+        return this.authRelay.submit(params as AuthSubmission);
+      case 'auth.cancel':
+        this.authRelay.cancel((params as AuthStart).id);
+        return true;
       case 'task.dispatch':
         return this.handleTaskDispatch(params as TaskDispatchParams);
       case 'task.followup':

@@ -8,5 +8,8 @@
     "build": "tsc -p tsconfig.json && node scripts/copy-static.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "qrcode-generator": "^2.0.4"
   }
 }

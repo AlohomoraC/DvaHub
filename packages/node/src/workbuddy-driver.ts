@@ -1,3 +1,4 @@
+import { loginWorkBuddy } from './workbuddy-auth.js';
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -67,6 +68,20 @@ export class WorkBuddyStreamJsonDriver implements AgentDriver {
 
   constructor(private readonly config: NodeDriverConfig) {}
 
+  private relayKey?: string;
+  private relayAuthenticated = false;
+
+  async startAuth(ctx: import('@dva/protocol').AuthContext) {
+    const bin = detectWorkBuddyBinary(this.config.binary);
+    if (!bin || !this.config.enabled) return false;
+    const result = await loginWorkBuddy(bin, resolveWorkBuddyNodeEnv(), ctx);
+    if (!result.ok || ctx.signal.aborted) return false;
+    this.relayKey = result.key;
+    this.relayAuthenticated = true;
+    this.cachedHealth = null;
+    return true;
+  }
+
   async getDescriptor(): Promise<DriverCapabilityDescriptor> {
     const health = await this.doctor();
     return {
@@ -133,7 +148,7 @@ export class WorkBuddyStreamJsonDriver implements AgentDriver {
       path.join(home, '.codebuddy', 'config.json'),
       path.join(home, '.workbuddy', 'auth.json'),
     ];
-    let hasSavedToken = Boolean(env.CODEBUDDY_API_KEY || this.config.api_key);
+    let hasSavedToken = Boolean(this.relayAuthenticated || env.CODEBUDDY_API_KEY || this.config.api_key);
     for (const p of authCandidates) {
       try {
         if (fs.existsSync(p)) {
@@ -198,10 +213,18 @@ export class WorkBuddyStreamJsonDriver implements AgentDriver {
     promptParts.push(input.prompt);
     args.push(promptParts.join('\n\n'));
 
+    const env = agentChildEnv(resolveWorkBuddyNodeEnv(), {}, input.retryRoute);
+    const key = this.relayKey || this.config.api_key;
+    if (key) env.CODEBUDDY_API_KEY = key;
+    if (this.relayKey) {
+      delete env.CODEBUDDY_API_KEY_DISABLED;
+      delete env.CODEBUDDY_AUTH_TOKEN;
+      delete env.AUTH_TOKEN;
+    }
     return new Promise<DriverTurnResult>((resolve) => {
       const child = spawn(bin, args, {
         cwd: input.cwd,
-        env: agentChildEnv(resolveWorkBuddyNodeEnv(), {}, input.retryRoute),
+        env,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       this.runningProcs.set(input.sessionRefId, child);
@@ -219,7 +242,7 @@ export class WorkBuddyStreamJsonDriver implements AgentDriver {
           buf = buf.slice(nl + 1);
           if (!line.startsWith('{')) continue;
           try {
-            const ev = JSON.parse(line) as Record<string, unknown>;
+            const ev = JSON.parse(key ? line.replaceAll(key, '[redacted]') : line) as Record<string, unknown>;
             if (typeof ev.session_id === 'string') sessionId = ev.session_id;
             if (ev.type === 'result') {
               if (ev.is_error && Array.isArray(ev.errors)) {
@@ -237,7 +260,7 @@ export class WorkBuddyStreamJsonDriver implements AgentDriver {
       });
 
       child.stderr.on('data', (chunk: Buffer) => {
-        input.callbacks.onStreamChunk('stderr', chunk.toString('utf8'));
+        if (!key) input.callbacks.onStreamChunk('stderr', chunk.toString('utf8'));
       });
 
       child.on('error', (err) => {
@@ -307,6 +330,9 @@ export class WorkBuddyStreamJsonDriver implements AgentDriver {
   }
 
   async dispose(): Promise<void> {
+    this.relayKey = undefined;
+    this.relayAuthenticated = false;
+    this.cachedHealth = null;
     for (const proc of this.runningProcs.values()) {
       proc.kill('SIGTERM');
     }

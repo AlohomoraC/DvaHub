@@ -1,3 +1,4 @@
+import { registerAuthCard } from './auth-card.js';
 import {
   buildSemanticTaskProgress,
   currentTurnMilestones,
@@ -31,6 +32,7 @@ import {
 } from './voice-client.js';
 
 interface MachineDriverInfo {
+  supportsAuth?: boolean;
   agentKind: string;
   enabled: boolean;
   healthy: boolean;
@@ -2290,6 +2292,8 @@ function publicHubBaseUrl(): string {
   return `${location.origin}${BASE_PATH}`;
 }
 
+registerAuthCard(apiFetch);
+
 async function apiFetch(route: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers || {});
   if (sessionToken && !headers.has('Authorization')) {
@@ -4271,7 +4275,8 @@ function renderMessages(opts: { forceScrollBottom?: boolean } = {}): void {
         ? buildInlineTurnArtifactChipsHtml(currentTask)
         : '';
 
-    let extraCard = '';
+    let extraCard = msg.meta?.kind === 'auth_session' && typeof msg.meta.authId === 'string'
+      ? `<dva-auth class="inline-card" data-status="${escapeHtml(String(msg.meta.authStatus || ''))}" data-id="${escapeHtml(msg.meta.authId)}"></dva-auth>` : '';
     const linkedTaskId = typeof msg.meta?.taskId === 'string' ? msg.meta.taskId : '';
     if (!taskMode && linkedTaskId) {
       const task = state.tasks.find((item) => item.taskId === linkedTaskId);
@@ -5333,6 +5338,8 @@ function renderSettingsMachinesList(): void {
             isEditing
               ? ''
               : `<div class="row-actions">
+                   ${m.status === 'online' ? m.drivers.filter(d => d.enabled && d.supportsAuth).map(d =>
+                     `<button type="button" class="btn-secondary btn-xs" data-auth-machine="${escapeHtml(m.machineId)}" data-agent="${escapeHtml(d.agentKind)}">登录 ${escapeHtml(formatAgentName(d.agentKind))}</button>`).join('') : ''}
                    <button type="button" class="btn-secondary btn-xs" data-upgrade-machine="${escapeHtml(m.machineId)}">升级客户端</button>
                    <button type="button" class="btn-ghost btn-xs" data-start-rename="${escapeHtml(m.machineId)}">重命名</button>
                  </div>`
@@ -5849,6 +5856,13 @@ function connectNamedSse(): void {
       patchBottomLiveExecutionInPlace();
     } catch {
       // ignore
+    }
+  });
+
+  es.addEventListener('auth_session', ev => {
+    const { id, threadId } = JSON.parse((ev as MessageEvent).data);
+    if (threadId === activeThreadId) {
+      void document.querySelector<HTMLElement & { refresh(): Promise<void> }>(`dva-auth[data-id="${CSS.escape(id)}"]`)?.refresh();
     }
   });
 
@@ -7043,6 +7057,30 @@ async function init(): Promise<void> {
   // Client Machine Inline Renaming & 1-Click Remote Upgrade
   document.getElementById('machines-list')?.addEventListener('click', async (ev) => {
     const target = ev.target as HTMLElement;
+    const auth = target.closest<HTMLButtonElement>('[data-auth-machine]');
+    if (auth) {
+      auth.disabled = true;
+      try {
+        if (!crypto.subtle) throw new Error('请使用 HTTPS 登录');
+        const threadId = isTaskThread() ? generateConvId() : activeThreadId;
+        const res = await apiFetch('/api/v1/auth-relay', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ machineId: auth.dataset.authMachine, agentKind: auth.dataset.agent, threadId }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || '无法启动登录');
+        (document.getElementById('settings-dialog') as HTMLDialogElement).close();
+        if (threadId !== activeThreadId) await selectThread(threadId);
+        if (threadId === activeThreadId && !activeMessages.some(m => m.messageId === data.message.messageId)) {
+          activeMessages.push(data.message);
+        }
+        renderMessages({ forceScrollBottom: true });
+      } catch (err) {
+        (document.getElementById('settings-dialog') as HTMLDialogElement).close();
+        showBannerError(err instanceof Error ? err.message : '启动登录失败');
+      } finally { auth.disabled = false; }
+      return;
+    }
     const upgBtn = target.closest<HTMLButtonElement>('[data-upgrade-machine]');
     if (upgBtn?.dataset.upgradeMachine) {
       const machineId = upgBtn.dataset.upgradeMachine;

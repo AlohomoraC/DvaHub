@@ -1,3 +1,4 @@
+import { WorkBuddyStreamJsonDriver } from './workbuddy-driver.js';
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -128,6 +129,76 @@ describe('End-to-End D.va Hub <-> Node <-> Drivers <-> Worktree & Handoff', () =
     await hub.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
+
+  for (const mode of ['oauth', 'key', 'device', 'invalid']) {
+    it(`relays WorkBuddy ${mode} through authenticated HTTP and node WebSocket`, async () => {
+      const binary = path.join(tmpDir, 'fake.cjs');
+      fs.writeFileSync(binary, `#!/usr/bin/env node
+const mode = '${mode}';
+if (process.argv.includes('--version')) { console.log('test'); process.exit(0); }
+if (!process.env.BROWSER.endsWith('/open')) process.exit(2);
+if (mode === 'oauth') {
+  const server = require('http').createServer((req, res) => {
+    if (req.url !== '/callback?code=demo-secret&state=relay-test') process.exit(3);
+    res.end('ok');
+    server.close();
+  }).listen(0, '127.0.0.1', () => {
+    const redirect = 'http://localhost:' + server.address().port + '/callback';
+    console.error('https://www.workbuddy.cn/login?state=relay-test&redirect_uri=' + encodeURIComponent(redirect));
+  });
+} else if (mode === 'device') {
+  console.log(JSON.stringify({ verification_uri: 'https://www.workbuddy.cn/', user_code: 'demo-secret', qrPayload: 'demo-qr' }));
+  setTimeout(() => process.exit(0), 1500);
+} else if (process.argv.includes('/login')) {
+  console.error('Authentication required');
+  process.exit(1);
+} else {
+  if (process.argv.includes('demo-secret') || process.env.CODEBUDDY_API_KEY !== 'demo-secret') process.exit(4);
+  console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: mode === 'invalid', result: 'OK' }));
+}
+`, { mode: 0o700 });
+      const config = createDefaultNodeConfig(repoDir);
+      Object.assign(config.node, { machine_id: 'work-mac', hub_wss_url: `ws://127.0.0.1:${hubPort}/ws/node`,
+        runtime_socket: path.join(tmpDir, 'runtime.sock'), prevent_sleep_while_running: false });
+      const driver = new WorkBuddyStreamJsonDriver({ binary, enabled: true, voice_aliases: [], capabilities_tags: [] });
+      daemon = new DvaNodeDaemon({ config, token: 'test_node_token_123', customDrivers: new Map([['workbuddy', driver]]) });
+      await daemon.start();
+      const owner = hub.db.createWebSession().token;
+      const other = hub.db.createWebSession().token;
+      const api = (id = '', body?: unknown, token = owner) => fetch(baseUrl + '/api/v1/auth-relay?id=' + id, {
+        method: body ? 'POST' : 'GET', body: JSON.stringify(body),
+        headers: { 'X-Dva-Client': 'web', Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      });
+      const start = { threadId: 'conv_relay', agentKind: 'workbuddy', machineId: 'work-mac' };
+      const response = await api('', start);
+      assert.equal(response.status, 200);
+      const { message } = await response.json() as { message: { meta: { authId: string } } };
+      const id = message.meta.authId;
+      assert.equal((await api(id, undefined, other)).status, 404);
+      assert.equal((await api('', start)).status, 409);
+      const get = async () => (await api(id)).json() as Promise<import('@dva/protocol').AuthSession>;
+      await waitForCondition(async () => (await get()).status === 'waiting');
+      const s = await get();
+      assert.ok(s.challenge);
+      assert.equal(s.challenge.mode, mode === 'invalid' ? 'key' : mode);
+      if (mode !== 'device') {
+        const value = s.challenge.mode === 'oauth'
+          ? `http://localhost:${s.challenge.callbackPort}/callback?code=demo-secret&state=relay-test`
+          : 'demo-secret';
+        const modulePath = '../../web/dist/public/assets/auth-card.js';
+        const { seal } = await import(modulePath);
+        const submission = await seal(id, s.publicKey, value);
+        assert.ok(!JSON.stringify(submission).includes('demo-secret'));
+        assert.equal((await api('', submission, other)).status, 409);
+        assert.equal((await api('', submission)).status, 200);
+        assert.equal((await api('', submission)).status, 409);
+      }
+      await waitForCondition(async () => (await get()).status === (mode === 'invalid' ? 'failed' : 'done'));
+      assert.equal((await get()).challenge, undefined);
+      assert.doesNotMatch(JSON.stringify(hub.db.listThreadMessages(start.threadId)), /demo-secret|demo-qr|relay-test/);
+      if (mode !== 'invalid') assert.equal((await driver.doctor()).authenticated, true);
+    });
+  }
 
   it('drains Offline Store-and-Forward queue, writes clean .dva/handoff.md, and bridges context across Codex -> Antigravity', async () => {
     // 1. Dispatch while `work-mac` is OFFLINE -> must enter `queued_offline`

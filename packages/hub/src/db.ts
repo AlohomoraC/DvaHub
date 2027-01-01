@@ -766,6 +766,11 @@ export class HubDatabase {
     return Number(res.changes) > 0 || linkedRoots.length > 0;
   }
 
+  finishAuthCard(threadId: string, id: string, status: string) {
+    this.db.prepare(`UPDATE thread_messages SET meta_json = json_set(meta_json, '$.authStatus', ?)
+      WHERE thread_id = ? AND json_extract(meta_json, '$.authId') = ?`).run(status, threadId, id);
+  }
+
   addThreadMessage(input: {
     threadId: string;
     role: 'user' | 'assistant' | 'system';

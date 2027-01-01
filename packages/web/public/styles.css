@@ -5357,3 +5357,9 @@ dialog::backdrop {
 .voice-ptt-hud.is-recognizing :is(.voice-hud-dot, .voice-hud-bars, .voice-hud-timer, .voice-hud-finish-btn) {
   display: none;
 }
+
+dva-auth.inline-card { gap: .65rem; align-items: center; }
+dva-auth input { min-width: 0; flex: 1 1 13rem; padding: .6rem; border: 1px solid var(--border-color); border-radius: .55rem; background: transparent; color: inherit; font: inherit; }
+dva-auth small { flex-basis: 100%; }
+dva-auth img { width: min(100%, 14rem); margin-inline: auto; image-rendering: pixelated; }
+dva-auth span { font-variant-numeric: tabular-nums; }

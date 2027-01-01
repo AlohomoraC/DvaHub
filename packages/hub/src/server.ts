@@ -1,3 +1,4 @@
+import { AuthRelay } from './auth-relay.js';
 import product from '../../../package.json' with { type: 'json' };
 import http from 'node:http';
 import fs from 'node:fs';
@@ -360,6 +361,7 @@ export class DvaHubServer {
   public readonly brain: DualTierBrain;
   public readonly sessions: SessionRegistry;
   public readonly nodeMux: NodeMultiplexer;
+  private readonly authRelay: AuthRelay;
   public readonly interactionBus: InteractionBus;
   public readonly orchestrator: TaskOrchestrator;
   public readonly modalityResolver: ReplyModalityResolver;
@@ -423,6 +425,23 @@ export class DvaHubServer {
       broadcast,
       options.allowDevAutoRegister ?? false,
     );
+
+    this.authRelay = new AuthRelay(this.nodeMux, s => {
+      if (['done', 'failed', 'expired', 'offline'].includes(s.status)) {
+        this.db.finishAuthCard(s.threadId, s.id, s.status);
+      }
+      this.broadcastEvent({ type: 'auth_session', id: s.id, threadId: s.threadId });
+      if (s.status === 'done') {
+        const machine = this.db.getMachine(s.machineId);
+        const driver = machine?.drivers.find(d => d.agentKind === s.agentKind);
+        if (machine && driver) {
+          driver.healthy = true;
+          this.broadcastEvent({ type: 'machine.updated', machine: this.db.upsertMachineOnline(machine) });
+        }
+      }
+    });
+    this.nodeMux.authEvent = (id, event) => this.authRelay.receive(id, event);
+    this.nodeMux.authOffline = id => this.authRelay.offline(id);
 
     this.sseBroker = new NamedSseBroker(
       (sessionRefId) => {
@@ -2312,6 +2331,55 @@ export class DvaHubServer {
       if (!this.isAuthorized(req, url)) {
         this.sendJson(res, 401, { error: 'Unauthorized: please sign in to D.va Control Plane' });
         return;
+      }
+
+      if (pathname === '/api/v1/auth-relay') {
+        res.setHeader('Cache-Control', 'no-store');
+        const token = this.extractAuthToken(req, url);
+        const owner = token && this.requiredAdminToken === token ? 'admin' : this.db.getWebSessionByToken(token)?.sessionId;
+        if (!owner || (req.headers.origin && (!URL.canParse(req.headers.origin) ||
+            new URL(req.headers.origin).host !== req.headers.host)) ||
+            url.searchParams.has('token') || !req.headers['x-dva-client'] ||
+            req.headers['sec-fetch-site'] === 'cross-site') {
+          return this.sendJson(res, 403, { error: '请登录后操作' });
+        }
+        if (method === 'GET') {
+          const session = this.authRelay.get(owner, url.searchParams.get('id') || '');
+          return this.sendJson(res, session ? 200 : 404, session ?? {});
+        }
+        if (method !== 'POST' || !req.headers['content-type']?.startsWith('application/json')) {
+          return this.sendJson(res, 400, {});
+        }
+        try {
+          const body = await this.readJsonBody<import('@dva/protocol').AuthSubmission & {
+            machineId: string; agentKind: string; threadId: string;
+          }>(req, 24000);
+          if (body.id) {
+            const ok = await this.authRelay.submit(owner, body);
+            return this.sendJson(res, ok ? 200 : 409, { ok });
+          }
+          const { machineId, agentKind, threadId } = body;
+          const machine = this.db.getMachine(machineId);
+          if (typeof threadId !== 'string' || !/^conv_[a-zA-Z0-9_-]{1,96}$/.test(threadId) || !machine ||
+              !machine.drivers.some(d => d.agentKind === agentKind && d.enabled && d.supportsAuth)) {
+            return this.sendJson(res, 400, { error: '客户端暂不支持登录' });
+          }
+          if (!this.nodeMux.isMachineOnline(machineId)) {
+            return this.sendJson(res, 409, { error: '客户端已离线' });
+          }
+          const session = this.authRelay.start(owner, machineId, agentKind, threadId);
+          if (!session) return this.sendJson(res, 409, { error: '已有登录进行中' });
+          if (!this.db.getConversation(threadId)) {
+            const conversation = this.db.upsertConversation({ conversationId: threadId, title: '远端登录', sourceChannel: 'web' });
+            this.broadcastEvent({ type: 'conversation.updated', conversation });
+          }
+          const message = this.db.addThreadMessage({ threadId, role: 'assistant',
+            contentMd: `登录 ${machine.displayName} · ${agentKind}`, meta: { kind: 'auth_session', authId: session.id } });
+          this.broadcastEvent({ type: 'message.created', message });
+          return this.sendJson(res, 200, { message });
+        } catch {
+          return this.sendJson(res, 400, { error: '认证请求失败' });
+        }
       }
 
       // ======================================================================

@@ -441,6 +441,7 @@ export interface NodeUpgradeResult {
 }
 
 export type HubToNodeMethod =
+  | 'auth.start' | 'auth.submit' | 'auth.cancel'
   | 'task.dispatch'
   | 'task.followup'
   | 'task.interrupt'
@@ -457,6 +458,7 @@ export type HubToNodeMethod =
   | 'node.upgrade';
 
 export type NodeToHubMethod =
+  | 'auth.challenge' | 'auth.result'
   | 'node.hello'
   | 'event.milestone'
   | 'event.interaction'
@@ -468,6 +470,7 @@ export type NodeToHubMethod =
 // ============================================================================
 
 export type HubBroadcastEvent =
+  | { type: 'auth_session'; id: string; threadId: string }
   | { type: 'machine.updated'; machine: MachineRecord }
   | { type: 'project.updated'; project: ProjectRecord }
   | { type: 'task.updated'; task: TaskRecord }

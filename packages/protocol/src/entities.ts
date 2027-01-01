@@ -171,6 +171,7 @@ export interface InteractionDecision {
 }
 
 export interface DriverCapabilityDescriptor {
+  supportsAuth?: boolean;
   agentKind: AgentKind;
   enabled: boolean;
   healthy: boolean;

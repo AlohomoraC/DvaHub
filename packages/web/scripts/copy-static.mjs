@@ -10,3 +10,5 @@ fs.mkdirSync(distPublic, { recursive: true });
 for (const entry of fs.readdirSync(srcPublic)) {
   fs.copyFileSync(path.join(srcPublic, entry), path.join(distPublic, entry));
 }
+fs.copyFileSync(path.resolve(root, '../../node_modules/qrcode-generator/dist/qrcode.mjs'),
+  path.join(distPublic, 'assets/qrcode.js'));
