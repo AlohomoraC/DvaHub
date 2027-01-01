@@ -50,6 +50,37 @@ describe('@dva/hub control plane', () => {
     }
   });
 
+  it('requires a live browser session for reports and hides history', async () => {
+    const cfg = createDefaultHubConfig();
+    cfg.server.listen = '127.0.0.1:0';
+    cfg.server.base_path = '/dva';
+    cfg.server.db_path = path.join(tmpContextDir, 'test.sqlite');
+    cfg.server.context_dir = tmpContextDir;
+    cfg.server.admin_token = 'secret';
+    const server = new DvaHubServer({ config: cfg });
+    const { port } = await server.start();
+    try {
+      const route = '/reports/2026/investment/annual-review/';
+      const url = 'http://127.0.0.1:' + port + '/dva' + route;
+      const dir = path.join(tmpContextDir, route);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'index.html'), 'private');
+      const anon = await fetch(url + '?token=secret', { redirect: 'manual' });
+      assert.equal(anon.status, 303);
+      assert.equal(anon.headers.get('location'), '/dva/?report=' + encodeURIComponent(route));
+      const { token } = server.db.createWebSession();
+      const headers = { Cookie: 'dva_session=' + token };
+      const report = await fetch(url, { headers });
+      assert.equal(await report.text(), 'private');
+      assert.match(report.headers.get('cache-control')!, /no-store/);
+      assert.equal((await fetch(url + 'history/', { headers })).status, 404);
+      server.db.revokeWebSession(token);
+      assert.equal((await fetch(url, { headers, redirect: 'manual' })).status, 303);
+    } finally {
+      await server.stop();
+    }
+  });
+
   it('transcribes WebM without dispatch, and routes MP4 once through the audio gateway', async () => {
     const clip = Buffer.from('TEXT:你好，扣代克斯');
     const asr = await fetch(baseUrl + '/dva/api/v1/voice/asr', {

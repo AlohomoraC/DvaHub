@@ -8007,6 +8007,13 @@ async function init(): Promise<void> {
     }
   });
 
+  function returnToReport(): boolean {
+    const report = new URLSearchParams(location.search).get('report');
+    if (!report || !/^\/reports\/\d{4}\/[a-z0-9-]+\/[a-z0-9-]+\/$/.test(report)) return false;
+    location.replace(apiUrl(report));
+    return true;
+  }
+
   // Auth check & Email OTP / Bootstrap Login
   const authRes = await apiFetch('/api/v1/auth/status');
   if (authRes.ok) {
@@ -8111,6 +8118,7 @@ async function init(): Promise<void> {
       otpInp.value = '';
       setOtpStep('email');
       (document.getElementById('login-dialog') as HTMLDialogElement).close();
+      if (returnToReport()) return;
       await refreshAll();
       connectNamedSse();
     } catch (err) {
@@ -8171,6 +8179,7 @@ async function init(): Promise<void> {
     }
     errEl.hidden = true;
     pwdInput.value = '';
+    if (returnToReport()) return;
     (document.getElementById('login-dialog') as HTMLDialogElement).close();
     await refreshAll();
     connectNamedSse();

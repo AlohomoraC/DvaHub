@@ -2322,6 +2322,39 @@ export class DvaHubServer {
         return;
       }
 
+      if (pathname.startsWith('/reports/')) {
+        res.removeHeader('Access-Control-Allow-Origin');
+        res.removeHeader('Access-Control-Allow-Credentials');
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.setHeader('Referrer-Policy', 'no-referrer');
+        res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+        const match = /^\/reports\/(\d{4})\/([a-z0-9-]+)\/([a-z0-9-]+)\/$/.exec(pathname);
+        const dbPath = this.options.config.server.db_path;
+        if (!match || dbPath === ':memory:' || !['GET', 'HEAD'].includes(method)) {
+          res.writeHead(404).end();
+          return;
+        }
+        const session = req.headers.cookie?.match(/(?:^|;\s*)dva_session=(dva_sess_[a-f0-9]{64})(?:;|$)/);
+        if (!session || !this.db.verifyWebSession(session[1])) {
+          const base = (this.options.config.server.base_path || '').replace(/\/+$/, '');
+          res.writeHead(303, { Location: base + '/?report=' + encodeURIComponent(pathname) }).end();
+          return;
+        }
+        const file = path.join(path.dirname(expandHomePath(dbPath)), 'reports', ...match.slice(1), 'index.html');
+        if (!fs.existsSync(file)) {
+          res.writeHead(404).end();
+          return;
+        }
+        const body = await fs.promises.readFile(file);
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Length': body.length,
+          'Content-Security-Policy': "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        });
+        res.end(method === 'HEAD' ? undefined : body);
+        return;
+      }
+
       if ((method === 'GET' || method === 'HEAD') && !pathname.startsWith('/api/')) {
         this.serveStaticWebAsset(pathname, res, method === 'HEAD');
         return;
